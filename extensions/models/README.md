@@ -7,7 +7,7 @@ A read-only incident-context layer over the [Datadog](https://www.datadoghq.com)
 API and GitHub, for [swamp](https://swamp.club). When an incident is firing,
 an agent (or a workflow) needs queryable context fast: what the monitor says,
 what the logs show, what errors a service is throwing, and — crucially — which
-recent change is the likely cause. This model provides five read-only methods
+recent change is the likely cause. This model provides six read-only methods
 that answer those questions and persist every answer as a typed swamp resource,
 so downstream CEL / `data.latest()` consumers can read individual fields.
 
@@ -31,8 +31,8 @@ swamp model create datadog --type @mgreten/datadog-readonly
 
 ### Datadog credentials (vault-wired)
 
-The four Datadog-calling methods (`validateAuth`, `searchLogs`, `errorEvents`,
-`monitorContext`) need two Datadog credentials:
+The Datadog-calling methods (`validateAuth`, `searchLogs`, `countLogs`,
+`errorEvents`, `monitorContext`) need two Datadog credentials:
 
 - an **org API Key** (the `DD-API-KEY` header), and
 - a **scoped Application Key** (the `DD-APPLICATION-KEY` header) with only these
@@ -88,6 +88,33 @@ swamp model method run datadog searchLogs \
   --input query=timeout --input service=api --input env=prod --input limit=25
 ```
 
+Return custom attributes, page through up to 5000 rows, and keep stdout small:
+
+```sh
+swamp model method run datadog searchLogs --literal-inputs \
+  --input 'query=@user_id:2070906 service:company_cam' \
+  --input 'attributes=user_id,controller,action,http.url_details.path,payload.params' \
+  --input from=2026-12-01T00:00:00Z --input to=2026-12-08T00:00:00Z \
+  --input maxRows=5000 --skip-reports --json
+```
+
+Count logs by status code and controller instead of fetching rows:
+
+```sh
+swamp model method run datadog countLogs --literal-inputs \
+  --input 'query=@user_id:2070906 service:company_cam' \
+  --input groupBy=http.status_code,controller --input lookbackMinutes=1440
+```
+
+### Queries that start with `@`
+
+The swamp CLI reads an `--input` value that starts with `@` as a file path
+(`--input 'query=@user_id:1'` fails with "Input file not found"). Either pass
+`--literal-inputs`, which turns that off for every input, or escape it as
+`\@`. The CLI keeps `\@` verbatim in the middle of a value, so this model
+turns every `\@` in the query back into `@` before calling Datadog; both
+`query=\@user_id:1` and `query=service:x -\@controller:Graphql*` work.
+
 Pull a service's recent errors:
 
 ```sh
@@ -125,14 +152,65 @@ No arguments. Cheap authenticated ping (`GET /api/v1/validate`) — returns
 
 ## Method: searchLogs
 
-| Argument         | Type   | Default | Notes                                             |
-| ---------------- | ------ | ------- | ------------------------------------------------- |
-| `query`          | string | —       | Datadog log search query string (required).       |
-| `service`        | string | —       | Optional; appended as `service:<v>`.              |
-| `env`            | string | —       | Optional; appended as `env:<v>`.                  |
-| `limit`          | int    | `50`    | Max rows, bounded to 1000.                        |
-| `from` / `to`    | string | —       | ISO 8601 window; both set overrides lookback.     |
-| `lookbackMinutes`| int    | `60`    | Minutes before `to` / now.                        |
+| Argument          | Type   | Default | Notes                                                                                         |
+| ----------------- | ------ | ------- | --------------------------------------------------------------------------------------------- |
+| `query`           | string | —       | Datadog log search query (required). See "Queries that start with `@`".                       |
+| `service`         | string | —       | Optional; appended as `service:<v>`.                                                          |
+| `env`             | string | —       | Optional; appended as `env:<v>`.                                                              |
+| `attributes`      | string | —       | Comma-separated attribute paths, without `@`. `http.status_code` is always returned.          |
+| `limit`           | int    | `50`    | Max rows when `maxRows` is unset (max 1000).                                                  |
+| `maxRows`         | int    | —       | Total rows across cursor-paginated pages of up to 1000 (max 10000). Overrides `limit`.        |
+| `cursor`          | string | —       | Resume from an earlier call's `nextCursor`. Pass the same query and explicit `from`/`to`.     |
+| `sampleSize`      | int    | `5`     | Rows copied into the summary resource (max 50).                                               |
+| `from` / `to`     | string | —       | ISO 8601 window; both set overrides lookback.                                                 |
+| `lookbackMinutes` | int    | `60`    | Minutes before `to` / now.                                                                    |
+
+Each call writes two uniquely named records, so repeated calls never overwrite
+each other:
+
+- `logs-<searchId>` (`log_search` resource): the effective query, window,
+  `resultCount`, `pages`, `truncated`, `nextCursor`, `statusCodeCounts`,
+  `statusCounts`, Datadog `warnings`, `rowsDataName`, and a short `sample`.
+- `logs-<searchId>-rows` (`log_rows` file, JSON Lines): every row. Each row has
+  `id`, `timestamp`, `service`, `status`, `message`, `host`, and `attributes`,
+  which maps each requested path to its value (`null` when absent). Dotted paths
+  such as `http.url_details.path` read nested objects; `payload.params` returns
+  the whole object.
+
+The run log prints a short summary with the counts and the exact commands to
+read both records:
+
+```sh
+swamp data query 'modelName == "datadog" && name == "logs-<searchId>-rows"' --select content | jq -c 'select(.attributes["http.status_code"] >= 400)'
+```
+
+`searchId` is the UTC time plus a random suffix, such as
+`20261208T053658Z-086967`. When `truncated` is true, raise `maxRows` or resume
+with `--input cursor=<nextCursor>`; there is no need to halve the window by
+hand. Add `--skip-reports` to `--json` runs to keep the output to a few KB.
+
+A query that matches every attribute with a wildcard, such as `*:*12345*`, can
+time out with 408. Search one attribute (`@user_id:12345`), add `service:`, or
+shorten the window; the 408 error says the same.
+
+## Method: countLogs
+
+Counts every log matching a query with the logs aggregate endpoint
+(`POST /api/v2/logs/analytics/aggregate`), so it costs two requests whatever
+the volume and fetches no rows.
+
+| Argument          | Type   | Default            | Notes                                                                                   |
+| ----------------- | ------ | ------------------ | --------------------------------------------------------------------------------------- |
+| `query`           | string | —                  | Datadog log search query (required).                                                    |
+| `service` / `env` | string | —                  | Optional facets appended to the query.                                                  |
+| `groupBy`         | string | `http.status_code` | Up to 4 comma-separated facets without `@`, such as `controller`, `action`, `status`.   |
+| `limit`           | int    | `25`               | Max buckets per facet, largest first.                                                   |
+| `from` / `to`     | string | —                  | ISO 8601 window.                                                                        |
+| `lookbackMinutes` | int    | `60`               | Minutes before `to` / now.                                                              |
+
+It writes `counts-<countId>` (`log_count` resource) with `total`, `buckets`
+(`{ key, count }`), and `otherCount` (logs without the facet or past the bucket
+limit), and prints the buckets in the run log.
 
 ## Method: errorEvents
 
@@ -216,8 +294,10 @@ if you must cap tight, read `note` before concluding "no suspects."
   `requireAuth()` validates presence up front so a misconfigured instance fails
   with a readable error rather than a Datadog 403.
 - **Logs / errors** use the v2 logs-search endpoint
-  (`POST /api/v2/logs/events/search`). `errorEvents` is `searchLogs` with a
-  forced `status:error` filter — an error-tracking proxy, not a distinct API.
+  (`POST /api/v2/logs/events/search`), following `meta.page.after` cursors.
+  `errorEvents` is a search with a forced `status:error` filter — an
+  error-tracking proxy, not a distinct API. `countLogs` uses the v2 aggregate
+  endpoint (`POST /api/v2/logs/analytics/aggregate`), which reads logs too.
 - **Monitor context** reads `GET /api/v1/monitor/<id>` for the definition and
   `POST /api/v2/events/search` (query `source:alert @monitor.id:<id>`) for the
   monitor's recent state-transition (alert) events. The older

@@ -13,10 +13,14 @@ import {
   countShaMatches,
   ddHeaders,
   type FetchLike,
+  formatSearchSummary,
   type GhRunner,
+  makeRunId,
+  parseAttributePaths,
   parseDeployments,
   parseErrorLogsResponse,
   parseEventsResponse,
+  parseFacets,
   parseLogsResponse,
   parseMergedPrs,
   rankSuspects,
@@ -24,6 +28,7 @@ import {
   requireCorrelateConfig,
   resolveWindow,
   runCorrelateDeploys,
+  runCountLogs,
   runErrorEvents,
   runMonitorContext,
   runSearchLogs,
@@ -240,6 +245,7 @@ Deno.test("parseLogsResponse: flattens v2 log rows", () => {
     status: "error",
     message: "boom",
     host: "web-1",
+    attributes: { "http.status_code": null },
   });
   assertEquals(logs[1].id, "BBB");
   assertEquals(logs[1].service, "");
@@ -544,7 +550,10 @@ Deno.test("buildCorrelationNote: full-page truncation note fires when a fetch hi
     "carries the actionable remediation",
   );
   // The PR page (10 < 25) did NOT hit its cap → not named.
-  assert(!note.includes("maxPrs cap"), "does not warn about the uncapped PR page");
+  assert(
+    !note.includes("maxPrs cap"),
+    "does not warn about the uncapped PR page",
+  );
 });
 
 Deno.test("buildCorrelationNote: names both caps when both pages are full", () => {
@@ -663,7 +672,9 @@ Deno.test("runMonitorContext: v1 monitor def + v2 events search, parses response
   assertEquals(rec.events[0].alertType, "error");
   assertEquals(rec.events[1].alertType, "success");
   // v1 monitor definition GET
-  assert(calls[0].url.startsWith("https://api.datadoghq.com/api/v1/monitor/777"));
+  assert(
+    calls[0].url.startsWith("https://api.datadoghq.com/api/v1/monitor/777"),
+  );
   // v2 events search POST scoped to the monitor's alert events
   assertEquals(calls[1].url, "https://api.datadoghq.com/api/v2/events/search");
   assertEquals(calls[1].method, "POST");
@@ -679,19 +690,292 @@ Deno.test("runSearchLogs: POSTs to v2 search with facet-joined query", async () 
       data: [{ id: "L1", attributes: { message: "x", service: "api" } }],
     }),
   );
-  const rec = await runSearchLogs(fetch, g(), {
+  const { record, rows } = await runSearchLogs(fetch, g(), {
     query: "timeout",
     service: "api",
     env: "prod",
     limit: 10,
+    sampleSize: 5,
   }, now);
-  assertEquals(rec.resultCount, 1);
-  assertEquals(rec.query, "timeout service:api env:prod");
+  assertEquals(record.resultCount, 1);
+  assertEquals(rows.length, 1);
+  assertEquals(record.query, "timeout service:api env:prod");
+  assertEquals(calls.length, 1, "no cursor in the response, so one page");
   assertEquals(calls[0].method, "POST");
   assert(calls[0].url.endsWith("/api/v2/logs/events/search"));
   const sentBody = JSON.parse(calls[0].body!);
   assertEquals(sentBody.filter.query, "timeout service:api env:prod");
   assertEquals(sentBody.page.limit, 10);
+});
+
+// ── searchLogs: attributes, pagination, naming ────────────────────────
+
+/** A fetch stub that serves one canned response per call, in order. */
+function sequenceFetch(bodies: unknown[]): {
+  fetch: FetchLike;
+  sent: Array<Record<string, unknown>>;
+} {
+  const sent: Array<Record<string, unknown>> = [];
+  const fetch: FetchLike = (_url, init) => {
+    sent.push(JSON.parse(init?.body ?? "{}"));
+    const body = bodies[sent.length - 1] ?? { data: [] };
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      text: () => Promise.resolve(JSON.stringify(body)),
+    });
+  };
+  return { fetch, sent };
+}
+
+/** A v2 log row with custom attributes. */
+function ddLog(id: string, status: string, custom: Record<string, unknown>) {
+  return {
+    id,
+    attributes: {
+      timestamp: "t",
+      service: "company_cam",
+      status,
+      attributes: custom,
+    },
+  };
+}
+
+Deno.test("parseLogsResponse: returns requested nested and dotted attribute paths", () => {
+  const rows = parseLogsResponse(
+    {
+      data: [{
+        id: "A",
+        attributes: {
+          status: "info",
+          host: "web-1",
+          attributes: {
+            user_id: 2070906,
+            controller: "ProjectsController",
+            http: { status_code: 422, url_details: { path: "/v2/projects/9" } },
+            payload: { params: { id: "9", project: { name: "X" } } },
+            "dd.trace_id": "abc",
+          },
+        },
+      }],
+    },
+    parseAttributePaths(
+      "user_id, @controller,\\@http.url_details.path payload.params,dd.trace_id,missing.path,host",
+    ),
+  );
+  assertEquals(rows[0].attributes, {
+    "http.status_code": 422,
+    user_id: 2070906,
+    controller: "ProjectsController",
+    "http.url_details.path": "/v2/projects/9",
+    "payload.params": { id: "9", project: { name: "X" } },
+    "dd.trace_id": "abc",
+    "missing.path": null,
+    host: "web-1",
+  });
+});
+
+Deno.test("parseAttributePaths: status code first, deduplicated, @ stripped", () => {
+  assertEquals(parseAttributePaths(), ["http.status_code"]);
+  assertEquals(
+    parseAttributePaths("@http.status_code,user_id,user_id"),
+    ["http.status_code", "user_id"],
+  );
+});
+
+Deno.test("buildLogQuery: turns the CLI's \\@ escape back into @ everywhere", () => {
+  assertEquals(
+    buildLogQuery("\\@user_id:1 -\\@controller:Graphql*", "company_cam"),
+    "@user_id:1 -@controller:Graphql* service:company_cam",
+  );
+});
+
+Deno.test("runSearchLogs: follows the cursor until maxRows, then reports nextCursor", async () => {
+  const now = Date.parse("2026-07-14T12:00:00Z");
+  const page = (prefix: string, n: number, after?: string) => ({
+    data: Array.from(
+      { length: n },
+      (_, i) => ddLog(`${prefix}${i}`, "info", { http: { status_code: 200 } }),
+    ),
+    meta: after ? { page: { after } } : {},
+  });
+  const { fetch, sent } = sequenceFetch([
+    page("a", 1000, "c1"),
+    page("b", 1000, "c2"),
+    page("c", 500, "c3"),
+  ]);
+  const { record, rows } = await runSearchLogs(
+    fetch,
+    g(),
+    {
+      query: "x",
+      limit: 50,
+      maxRows: 2500,
+      sampleSize: 2,
+    },
+    now,
+    () => "abc123",
+  );
+  assertEquals(sent.map((b) => b.page), [
+    { limit: 1000 },
+    { limit: 1000, cursor: "c1" },
+    { limit: 500, cursor: "c2" },
+  ]);
+  assertEquals(rows.length, 2500);
+  assertEquals(record.resultCount, 2500);
+  assertEquals(record.pages, 3);
+  assertEquals(record.truncated, true);
+  assertEquals(record.nextCursor, "c3");
+  assertEquals(record.sample.length, 2);
+  assertEquals(record.searchId, "20260714T120000Z-abc123");
+  assertEquals(record.rowsDataName, "logs-20260714T120000Z-abc123-rows");
+});
+
+Deno.test("runSearchLogs: stops at the last page and counts status codes", async () => {
+  const now = Date.parse("2026-07-14T12:00:00Z");
+  const { fetch, sent } = sequenceFetch([
+    {
+      data: [
+        ddLog("1", "info", { http: { status_code: 200 } }),
+        ddLog("2", "error", { http: { status_code: 503 } }),
+      ],
+      meta: { page: { after: "c1" } },
+    },
+    {
+      data: [
+        ddLog("3", "info", { http: { status_code: 200 } }),
+        ddLog("4", "info", {}),
+      ],
+      meta: { warnings: [{ code: "unknown_index", title: "Unknown index" }] },
+    },
+  ]);
+  const { record } = await runSearchLogs(fetch, g(), {
+    query: "x",
+    limit: 50,
+    maxRows: 1000,
+    sampleSize: 5,
+    cursor: "c0",
+  }, now);
+  assertEquals((sent[0].page as { cursor: string }).cursor, "c0");
+  assertEquals(sent.length, 2);
+  assertEquals(record.truncated, false);
+  assertEquals(record.nextCursor, null);
+  assertEquals(record.statusCodeCounts, { "200": 2, "503": 1, none: 1 });
+  assertEquals(record.statusCounts, { info: 3, error: 1 });
+  assertEquals(record.warnings, ["unknown_index: Unknown index"]);
+});
+
+Deno.test("makeRunId: data-name safe and unique per call", () => {
+  const now = Date.parse("2026-07-14T12:00:00.123Z");
+  const a = makeRunId(now);
+  const b = makeRunId(now);
+  assert(!/[:]/.test(a), "no colons in data names");
+  assert(a.startsWith("20260714T120000Z-"));
+  assert(a !== b, "same instant still gives distinct names");
+});
+
+Deno.test("formatSearchSummary: names the data and the resume cursor", () => {
+  const text = formatSearchSummary({
+    ok: true,
+    ts: "t",
+    searchId: "S",
+    query: "q",
+    service: null,
+    env: null,
+    window: { from: "f", to: "t" },
+    maxRows: 10,
+    pages: 1,
+    resultCount: 10,
+    truncated: true,
+    nextCursor: "CUR",
+    attributePaths: ["http.status_code"],
+    statusCodeCounts: { "200": 9, "500": 1 },
+    statusCounts: { info: 10 },
+    warnings: [],
+    rowsDataName: "logs-S-rows",
+    sample: [],
+  }, "datadog");
+  assert(text.includes("http.status_code: 200×9, 500×1"));
+  assert(text.includes("cursor=CUR"));
+  assert(text.includes('name == "logs-S-rows"'));
+  assert(text.split("\n").length < 10, "stays short");
+});
+
+// ── countLogs ─────────────────────────────────────────────────────────
+
+Deno.test("parseFacets: bare reserved facets, @ for attributes, at most 4", () => {
+  assertEquals(parseFacets("status, controller,\\@http.status_code"), [
+    "status",
+    "@controller",
+    "@http.status_code",
+  ]);
+  assertThrows(() => parseFacets(" , "), Error, "needs a facet");
+  assertThrows(() => parseFacets("a,b,c,d,e"), Error, "at most 4");
+});
+
+Deno.test("runCountLogs: groups by facet and reports logs outside the buckets", async () => {
+  const now = Date.parse("2026-07-14T12:00:00Z");
+  const { fetch, sent } = sequenceFetch([
+    { data: { buckets: [{ by: {}, computes: { c0: 120 } }] } },
+    {
+      data: {
+        buckets: [
+          { by: { "@http.status_code": 503 }, computes: { c0: 15 } },
+          { by: { "@http.status_code": 200 }, computes: { c0: 100 } },
+        ],
+      },
+    },
+  ]);
+  const rec = await runCountLogs(
+    fetch,
+    g(),
+    {
+      query: "service:company_cam \\@controller:HealthController",
+      groupBy: "http.status_code",
+      limit: 25,
+      lookbackMinutes: 15,
+    },
+    now,
+    () => "xyz",
+  );
+  assertEquals(
+    sent[0].group_by,
+    undefined,
+    "first call is the ungrouped total",
+  );
+  assertEquals(sent[1].group_by, [{
+    facet: "@http.status_code",
+    limit: 25,
+    sort: { aggregation: "count", order: "desc", type: "measure" },
+  }]);
+  assertEquals(
+    (sent[1].filter as { query: string }).query,
+    "service:company_cam @controller:HealthController",
+  );
+  assertEquals(rec.total, 120);
+  assertEquals(rec.buckets.map((b) => b.count), [100, 15]);
+  assertEquals(rec.otherCount, 5);
+  assertEquals(rec.countId, "20260714T120000Z-xyz");
+});
+
+Deno.test("ddRequest: 408 explains slow wildcard queries", async () => {
+  const fetchImpl: FetchLike = () =>
+    Promise.resolve({
+      ok: false,
+      status: 408,
+      text: () => Promise.resolve("Request Timeout"),
+    });
+  const err = await assertRejects(
+    () =>
+      runSearchLogs(fetchImpl, g(), {
+        query: "*:*12345*",
+        limit: 10,
+        sampleSize: 5,
+      }, Date.now()),
+    Error,
+  );
+  assert(String(err).includes("408"));
+  assert(String(err).includes("@user_id:12345"));
 });
 
 Deno.test("runErrorEvents: forces status:error and scopes to service", async () => {
@@ -853,7 +1137,10 @@ Deno.test("runCorrelateDeploys: full deploy page → truncation note, empty susp
   assert(rec.note.length > 0, "empty suspects is explained, not silent");
   assert(rec.note.includes("maxDeploys"), "note names the capped fetch");
   // Zero-match clause ALSO fires (both scans non-empty, no SHA overlap).
-  assert(rec.note.includes("0 deploy↔PR SHA matches"), "zero-match clause fires");
+  assert(
+    rec.note.includes("0 deploy↔PR SHA matches"),
+    "zero-match clause fires",
+  );
 });
 
 Deno.test("runCorrelateDeploys: uses configured githubRepo + deployEnvironment", async () => {

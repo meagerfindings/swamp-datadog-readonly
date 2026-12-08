@@ -118,6 +118,12 @@ type MethodContext = {
     data: Record<string, unknown>,
     options?: { tags?: Record<string, string> },
   ) => Promise<Record<string, unknown>>;
+  createFileWriter: (
+    specName: string,
+    instanceName: string,
+    overrides?: { tags?: Record<string, string> },
+  ) => { writeText: (text: string) => Promise<Record<string, unknown>> };
+  definition: { name: string };
   modelType: string;
   modelId: string;
 };
@@ -257,6 +263,8 @@ export async function ddRequest(
   if (!res.ok) {
     const hint = res.status === 403
       ? " (403 — check the API/APP key pair and that the app key is authorized for this org/site)"
+      : res.status === 408
+      ? " (408 — Datadog timed out the query. Wildcards across every attribute such as *:*12345* are too slow: search one attribute (@user_id:12345), add service:, or shorten the window)"
       : "";
     throw new Error(
       `@mgreten/datadog-readonly: ${init.method} ${path} failed with ${res.status}${hint}: ${
@@ -539,24 +547,75 @@ const MonitorContextResultSchema = z.object({
   eventCount: z.number().int(),
 }).passthrough();
 
-/** Result schema for `searchLogs`. */
+/** One searchLogs row: reserved fields plus the requested attribute paths. */
+const LogRowSchema = z.object({
+  id: z.string(),
+  timestamp: z.string(),
+  service: z.string(),
+  status: z.string(),
+  message: z.string(),
+  host: z.string(),
+  attributes: z.record(z.string(), z.unknown()).describe(
+    "Requested attribute paths (without @) mapped to their values; null when " +
+      "the log lacks the path. Always includes http.status_code.",
+  ),
+});
+export type LogRow = z.infer<typeof LogRowSchema>;
+
+/**
+ * Result schema for `searchLogs`: a compact summary. The full rows live in the
+ * `log_rows` file named by `rowsDataName`, so `--json` output stays small.
+ */
 const SearchLogsResultSchema = z.object({
   ok: z.boolean(),
   ts: z.string(),
+  searchId: z.string(),
   query: z.string(),
   service: z.string().nullable(),
   env: z.string().nullable(),
   window: z.object({ from: z.string(), to: z.string() }),
-  limit: z.number().int(),
+  maxRows: z.number().int(),
+  pages: z.number().int(),
   resultCount: z.number().int(),
-  logs: z.array(z.object({
-    id: z.string(),
-    timestamp: z.string(),
-    service: z.string(),
-    status: z.string(),
-    message: z.string(),
-    host: z.string(),
+  truncated: z.boolean().describe(
+    "True when more rows matched than maxRows; resume with cursor=nextCursor.",
+  ),
+  nextCursor: z.string().nullable(),
+  attributePaths: z.array(z.string()),
+  statusCodeCounts: z.record(z.string(), z.number().int()).describe(
+    'Row counts by http.status_code ("none" when absent) across all rows.',
+  ),
+  statusCounts: z.record(z.string(), z.number().int()).describe(
+    "Row counts by log status (info, warn, error, ...) across all rows.",
+  ),
+  warnings: z.array(z.string()),
+  rowsDataName: z.string().describe(
+    "Name of the log_rows file holding every row as JSON Lines.",
+  ),
+  sample: z.array(LogRowSchema).describe(
+    "The first few rows, messages cut to 300 characters.",
+  ),
+}).passthrough();
+
+/** Result schema for `countLogs`. */
+const CountLogsResultSchema = z.object({
+  ok: z.boolean(),
+  ts: z.string(),
+  countId: z.string(),
+  query: z.string(),
+  service: z.string().nullable(),
+  env: z.string().nullable(),
+  window: z.object({ from: z.string(), to: z.string() }),
+  groupBy: z.array(z.string()),
+  total: z.number().int().describe("Every log matching the query."),
+  buckets: z.array(z.object({
+    key: z.record(z.string(), z.unknown()),
+    count: z.number().int(),
   })),
+  otherCount: z.number().int().describe(
+    "total minus the listed buckets: logs lacking the facet or past the limit.",
+  ),
+  warnings: z.array(z.string()),
 }).passthrough();
 
 /** Result schema for `errorEvents`. */
@@ -648,17 +707,55 @@ const MonitorContextArgs = z.object({
   ...WindowArgs,
 });
 
-/** Argument schema for `searchLogs`. */
-const SearchLogsArgs = z.object({
-  query: z.string().describe("Datadog log search query string."),
+/** Query fields shared by `searchLogs` and `countLogs`. */
+const QueryArgs = {
+  query: z.string().describe(
+    "Datadog log search query string. The CLI reads a value starting with @ " +
+      "as a file: pass --literal-inputs, or write \\@ (this model turns \\@ " +
+      "back into @ anywhere in the query).",
+  ),
   service: z.string().optional().describe(
     "Optional service facet (added to the query as service:<v>).",
   ),
   env: z.string().optional().describe(
     "Optional env facet (added to the query as env:<v>).",
   ),
+};
+
+/** Argument schema for `searchLogs`. */
+const SearchLogsArgs = z.object({
+  ...QueryArgs,
+  attributes: z.string().optional().describe(
+    "Comma-separated attribute paths to return per row, without @, e.g. " +
+      "user_id,controller,action,http.url_details.path,payload.params. " +
+      "http.status_code is always included.",
+  ),
   limit: z.number().int().positive().max(1000).default(50).describe(
-    "Max log rows (bounded, default 50, max 1000).",
+    "Max log rows when maxRows is unset (default 50, max 1000).",
+  ),
+  maxRows: z.number().int().positive().max(10000).optional().describe(
+    "Total rows to fetch across cursor-paginated pages of up to 1000 " +
+      "(max 10000). Overrides limit.",
+  ),
+  cursor: z.string().optional().describe(
+    "Resume from a previous call's nextCursor (same query and window).",
+  ),
+  sampleSize: z.number().int().min(0).max(50).default(5).describe(
+    "Rows copied into the summary resource (default 5). All rows go to the " +
+      "log_rows file.",
+  ),
+  ...WindowArgs,
+});
+
+/** Argument schema for `countLogs`. */
+const CountLogsArgs = z.object({
+  ...QueryArgs,
+  groupBy: z.string().default("http.status_code").describe(
+    "Comma-separated facets to count by, without @, e.g. http.status_code, " +
+      "controller, status, host. Default http.status_code. Up to 4.",
+  ),
+  limit: z.number().int().positive().max(1000).default(25).describe(
+    "Max buckets per facet, largest first (default 25).",
   ),
   ...WindowArgs,
 });
@@ -695,7 +792,9 @@ export function buildLogQuery(
   service?: string,
   env?: string,
 ): string {
-  const parts = [query.trim()].filter((p) => p.length > 0);
+  // `\@` is the CLI's escape for a leading @; the CLI keeps it verbatim
+  // elsewhere, so undo it everywhere before Datadog reads it as literal text.
+  const parts = [query.replace(/\\@/g, "@").trim()].filter((p) => p.length > 0);
   if (service) parts.push(`service:${service}`);
   if (env) parts.push(`env:${env}`);
   return parts.join(" ");
@@ -706,6 +805,7 @@ export function buildLogsBody(
   effectiveQuery: string,
   window: Window,
   limit: number,
+  cursor?: string,
 ): Record<string, unknown> {
   return {
     filter: {
@@ -714,8 +814,129 @@ export function buildLogsBody(
       to: new Date(window.toMs).toISOString(),
     },
     sort: "-timestamp",
-    page: { limit },
+    page: cursor ? { limit, cursor } : { limit },
   };
+}
+
+/** Attribute paths every searchLogs row carries, requested or not. */
+export const DEFAULT_LOG_ATTRIBUTES = ["http.status_code"];
+
+/** Split a comma/space list of attribute paths, dropping a leading @ or \@. */
+export function parseAttributePaths(input?: string): string[] {
+  const requested = (input ?? "")
+    .split(/[,\s]+/)
+    .map((p) => p.trim().replace(/^\\?@/, ""))
+    .filter((p) => p.length > 0);
+  return [...new Set([...DEFAULT_LOG_ATTRIBUTES, ...requested])];
+}
+
+/**
+ * Read a dotted path such as `http.url_details.path` from a log's attribute
+ * bag. Datadog keeps some keys with literal dots, so each step tries the
+ * longest matching key first.
+ */
+export function getAttributePath(obj: unknown, path: string): unknown {
+  const walk = (node: unknown, segs: string[]): unknown => {
+    if (segs.length === 0) return node;
+    if (node === null || typeof node !== "object") return undefined;
+    const rec = node as Record<string, unknown>;
+    for (let i = segs.length; i >= 1; i--) {
+      const key = segs.slice(0, i).join(".");
+      if (Object.hasOwn(rec, key)) {
+        const found = walk(rec[key], segs.slice(i));
+        if (found !== undefined) return found;
+      }
+    }
+    return undefined;
+  };
+  return walk(obj, path.split("."));
+}
+
+/** Datadog facets that are reserved attributes or tags, so take no @. */
+const BARE_FACETS = new Set([
+  "status",
+  "service",
+  "host",
+  "source",
+  "env",
+  "version",
+  "trace_id",
+]);
+
+/** Turn `controller` / `@controller` / `status` into Datadog facet names. */
+export function parseFacets(input: string): string[] {
+  const facets = input
+    .split(/[,\s]+/)
+    .map((f) => f.trim().replace(/^\\?@/, ""))
+    .filter((f) => f.length > 0)
+    .map((f) => BARE_FACETS.has(f) ? f : `@${f}`);
+  if (facets.length === 0) {
+    throw new Error("@mgreten/datadog-readonly: groupBy needs a facet name");
+  }
+  if (facets.length > 4) {
+    throw new Error(
+      "@mgreten/datadog-readonly: groupBy takes at most 4 facets",
+    );
+  }
+  return facets;
+}
+
+/** Build the v2 logs aggregate request body (count, optionally grouped). */
+export function buildAggregateBody(
+  effectiveQuery: string,
+  window: Window,
+  facets: string[],
+  limit: number,
+): Record<string, unknown> {
+  const body: Record<string, unknown> = {
+    compute: [{ aggregation: "count", type: "total" }],
+    filter: {
+      query: effectiveQuery,
+      from: new Date(window.fromMs).toISOString(),
+      to: new Date(window.toMs).toISOString(),
+    },
+  };
+  if (facets.length > 0) {
+    body.group_by = facets.map((facet) => ({
+      facet,
+      limit,
+      sort: { aggregation: "count", order: "desc", type: "measure" },
+    }));
+  }
+  return body;
+}
+
+/** A data-name-safe id: compact UTC time plus a random suffix. */
+export function makeRunId(
+  now: number,
+  rand: () => string = () => crypto.randomUUID().slice(0, 6),
+): string {
+  const compact = new Date(now).toISOString().replace(/[-:]/g, "").replace(
+    /\.\d+Z$/,
+    "Z",
+  );
+  return `${compact}-${rand()}`;
+}
+
+/** Search response metadata used for pagination and warnings. */
+type DdSearchMeta = {
+  meta?: {
+    status?: string;
+    page?: { after?: string };
+    warnings?: Array<{ code?: string; title?: string; detail?: string }>;
+  };
+};
+
+/** Collect Datadog warnings and partial-result status as readable strings. */
+function metaWarnings(resp: unknown): string[] {
+  const meta = (resp as DdSearchMeta)?.meta;
+  const out = (meta?.warnings ?? []).map((w) =>
+    [w.code, w.title, w.detail].filter(Boolean).join(": ")
+  );
+  if (meta?.status === "timeout") {
+    out.push("Datadog returned partial results (status: timeout)");
+  }
+  return out;
 }
 
 /** A raw v2 log row as returned by the Datadog logs-search endpoint. */
@@ -731,24 +952,54 @@ type DdLog = {
   };
 };
 
-/** Flatten a v2 logs search response into our log row schema. */
-export function parseLogsResponse(body: unknown): Array<{
-  id: string;
-  timestamp: string;
-  service: string;
-  status: string;
-  message: string;
-  host: string;
-}> {
+/**
+ * Map a v2 logs search response to log rows. Each row keeps the reserved
+ * fields and adds the requested attribute paths, read from the custom
+ * attributes first and then from the reserved ones (status, host, tags...).
+ */
+export function parseLogsResponse(
+  body: unknown,
+  attributePaths: string[] = DEFAULT_LOG_ATTRIBUTES,
+): LogRow[] {
   const data = (body as { data?: DdLog[] })?.data ?? [];
-  return data.map((d) => ({
-    id: d.id ?? "",
-    timestamp: d.attributes?.timestamp ?? "",
-    service: d.attributes?.service ?? "",
-    status: d.attributes?.status ?? "",
-    message: d.attributes?.message ?? "",
-    host: d.attributes?.host ?? "",
-  }));
+  return data.map((d) => {
+    const custom = d.attributes?.attributes ?? {};
+    const attributes: Record<string, unknown> = {};
+    for (const path of attributePaths) {
+      attributes[path] = getAttributePath(custom, path) ??
+        getAttributePath(d.attributes, path) ?? null;
+    }
+    return {
+      id: d.id ?? "",
+      timestamp: d.attributes?.timestamp ?? "",
+      service: d.attributes?.service ?? "",
+      status: d.attributes?.status ?? "",
+      message: d.attributes?.message ?? "",
+      host: d.attributes?.host ?? "",
+      attributes,
+    };
+  });
+}
+
+/** Count rows by a key, largest first. */
+function countBy<T>(
+  rows: T[],
+  key: (row: T) => string,
+): Record<string, number> {
+  const counts = new Map<string, number>();
+  for (const row of rows) {
+    const k = key(row);
+    counts.set(k, (counts.get(k) ?? 0) + 1);
+  }
+  return Object.fromEntries([...counts].sort((a, b) => b[1] - a[1]));
+}
+
+/** `200×130, 503×7` style text for a count map. */
+function formatCounts(counts: Record<string, number>): string {
+  const entries = Object.entries(counts);
+  return entries.length === 0
+    ? "none"
+    : entries.map(([k, n]) => `${k}×${n}`).join(", ");
 }
 
 /** Flatten a v2 logs search response into error rows (error-tracking view). */
@@ -929,24 +1180,47 @@ export async function runMonitorContext(
   };
 }
 
-/** Run a scoped Datadog log search over a window. */
+/**
+ * Run a scoped Datadog log search over a window, following the response
+ * cursor page by page until `maxRows` rows (or `limit` when unset) or the end.
+ * Returns the compact summary record plus every row for the log_rows file.
+ */
 export async function runSearchLogs(
   fetchImpl: FetchLike,
   g: GlobalArgs,
   args: z.infer<typeof SearchLogsArgs>,
   now: number = Date.now(),
-): Promise<z.infer<typeof SearchLogsResultSchema>> {
+  rand?: () => string,
+): Promise<{ record: z.infer<typeof SearchLogsResultSchema>; rows: LogRow[] }> {
   const win = resolveWindow(args, now);
   const effectiveQuery = buildLogQuery(args.query, args.service, args.env);
-  const body = buildLogsBody(effectiveQuery, win, args.limit);
-  const resp = await ddRequest(fetchImpl, g, "/api/v2/logs/events/search", {
-    method: "POST",
-    body,
-  });
-  const logs = parseLogsResponse(resp);
-  return {
+  const attributePaths = parseAttributePaths(args.attributes);
+  const maxRows = args.maxRows ?? args.limit;
+  const rows: LogRow[] = [];
+  const warnings: string[] = [];
+  let cursor = args.cursor;
+  let nextCursor: string | null = null;
+  let pages = 0;
+  while (rows.length < maxRows) {
+    const pageLimit = Math.min(1000, maxRows - rows.length);
+    const resp = await ddRequest(fetchImpl, g, "/api/v2/logs/events/search", {
+      method: "POST",
+      body: buildLogsBody(effectiveQuery, win, pageLimit, cursor),
+    });
+    pages++;
+    const pageRows = parseLogsResponse(resp, attributePaths);
+    rows.push(...pageRows);
+    warnings.push(...metaWarnings(resp));
+    nextCursor = (resp as DdSearchMeta)?.meta?.page?.after ?? null;
+    if (!nextCursor || pageRows.length === 0) break;
+    cursor = nextCursor;
+  }
+
+  const searchId = makeRunId(now, rand);
+  const record = {
     ok: true,
     ts: new Date(now).toISOString(),
+    searchId,
     query: effectiveQuery,
     service: args.service ?? null,
     env: args.env ?? null,
@@ -954,10 +1228,133 @@ export async function runSearchLogs(
       from: new Date(win.fromMs).toISOString(),
       to: new Date(win.toMs).toISOString(),
     },
-    limit: args.limit,
-    resultCount: logs.length,
-    logs,
+    maxRows,
+    pages,
+    resultCount: rows.length,
+    truncated: nextCursor !== null,
+    nextCursor,
+    attributePaths,
+    statusCodeCounts: countBy(
+      rows,
+      (r) => String(r.attributes["http.status_code"] ?? "none"),
+    ),
+    statusCounts: countBy(rows, (r) => r.status || "none"),
+    warnings,
+    rowsDataName: `logs-${searchId}-rows`,
+    sample: rows.slice(0, args.sampleSize).map((r) => ({
+      ...r,
+      message: r.message.length > 300
+        ? `${r.message.slice(0, 300)}…`
+        : r.message,
+    })),
   };
+  return { record, rows };
+}
+
+/** Short, human-readable lines describing a searchLogs result. */
+export function formatSearchSummary(
+  record: z.infer<typeof SearchLogsResultSchema>,
+  modelName: string,
+): string {
+  const lines = [
+    `${record.resultCount} rows in ${record.pages} page(s) for: ${record.query}`,
+    `window ${record.window.from} → ${record.window.to}`,
+    `http.status_code: ${formatCounts(record.statusCodeCounts)}`,
+    `status: ${formatCounts(record.statusCounts)}`,
+  ];
+  if (record.truncated) {
+    lines.push(
+      `more rows match: raise maxRows (max 10000) or resume with --input cursor=${record.nextCursor}`,
+    );
+  }
+  for (const w of record.warnings) lines.push(`warning: ${w}`);
+  lines.push(
+    `summary: data.latest("${modelName}", "logs-${record.searchId}")`,
+    `all rows (JSON Lines): swamp data query 'modelName == "${modelName}" && name == "${record.rowsDataName}"' --select content`,
+  );
+  return lines.join("\n");
+}
+
+/**
+ * Count logs matching a query, grouped by up to 4 facets, through the v2
+ * aggregate endpoint. A second ungrouped call gives the overall total so logs
+ * missing the facet or past the bucket limit show up as `otherCount`.
+ */
+export async function runCountLogs(
+  fetchImpl: FetchLike,
+  g: GlobalArgs,
+  args: z.infer<typeof CountLogsArgs>,
+  now: number = Date.now(),
+  rand?: () => string,
+): Promise<z.infer<typeof CountLogsResultSchema>> {
+  const win = resolveWindow(args, now);
+  const effectiveQuery = buildLogQuery(args.query, args.service, args.env);
+  const facets = parseFacets(args.groupBy);
+  const path = "/api/v2/logs/analytics/aggregate";
+  type AggResp = {
+    data?: {
+      buckets?: Array<
+        { by?: Record<string, unknown>; computes?: Record<string, unknown> }
+      >;
+    };
+  };
+  const totalResp = await ddRequest(fetchImpl, g, path, {
+    method: "POST",
+    body: buildAggregateBody(effectiveQuery, win, [], args.limit),
+  }) as AggResp;
+  const groupedResp = await ddRequest(fetchImpl, g, path, {
+    method: "POST",
+    body: buildAggregateBody(effectiveQuery, win, facets, args.limit),
+  }) as AggResp;
+  const toCount = (c?: Record<string, unknown>) => Number(c?.c0 ?? 0);
+  const total = (totalResp.data?.buckets ?? []).reduce(
+    (sum, b) => sum + toCount(b.computes),
+    0,
+  );
+  const buckets = (groupedResp.data?.buckets ?? [])
+    .map((b) => ({ key: b.by ?? {}, count: toCount(b.computes) }))
+    .sort((a, b) => b.count - a.count);
+  const listed = buckets.reduce((sum, b) => sum + b.count, 0);
+  return {
+    ok: true,
+    ts: new Date(now).toISOString(),
+    countId: makeRunId(now, rand),
+    query: effectiveQuery,
+    service: args.service ?? null,
+    env: args.env ?? null,
+    window: {
+      from: new Date(win.fromMs).toISOString(),
+      to: new Date(win.toMs).toISOString(),
+    },
+    groupBy: facets,
+    total,
+    buckets,
+    otherCount: Math.max(0, total - listed),
+    warnings: [...metaWarnings(totalResp), ...metaWarnings(groupedResp)],
+  };
+}
+
+/** Short, human-readable lines describing a countLogs result. */
+export function formatCountSummary(
+  record: z.infer<typeof CountLogsResultSchema>,
+  modelName: string,
+): string {
+  const lines = [
+    `${record.total} logs for: ${record.query}`,
+    `window ${record.window.from} → ${record.window.to}`,
+    `by ${record.groupBy.join(", ")}:`,
+    ...record.buckets.map((b) =>
+      `  ${
+        record.groupBy.map((f) => String(b.key[f] ?? "none")).join(" / ")
+      }: ${b.count}`
+    ),
+  ];
+  if (record.otherCount > 0) {
+    lines.push(`  (missing facet or past limit): ${record.otherCount}`);
+  }
+  for (const w of record.warnings) lines.push(`warning: ${w}`);
+  lines.push(`data: data.latest("${modelName}", "counts-${record.countId}")`);
+  return lines.join("\n");
 }
 
 /** Pull a service's error-status log stream over a window. */
@@ -1095,12 +1492,12 @@ export async function runCorrelateDeploys(
 
 /**
  * The swamp model: a read-only Datadog + GitHub incident-context layer with
- * five methods (validateAuth, searchLogs, errorEvents, monitorContext,
+ * six methods (validateAuth, searchLogs, countLogs, errorEvents, monitorContext,
  * correlateDeploys), each persisting a typed resource.
  */
 export const model = {
   type: "@mgreten/datadog-readonly",
-  version: "2026.07.16.1",
+  version: "2026.12.08.1",
   globalArguments: GlobalArgsSchema,
   resources: {
     monitor_context: {
@@ -1112,8 +1509,16 @@ export const model = {
     },
     log_search: {
       description:
-        "One row per searchLogs call: scoped log rows + the effective query.",
+        "One per searchLogs call, named logs-<searchId>: the effective query, " +
+        "counts by status code and status, pagination state, and a short sample.",
       schema: SearchLogsResultSchema,
+      lifetime: "infinite" as const,
+      garbageCollection: 2000,
+    },
+    log_count: {
+      description:
+        "One per countLogs call, named counts-<countId>: log counts grouped by facet.",
+      schema: CountLogsResultSchema,
       lifetime: "infinite" as const,
       garbageCollection: 2000,
     },
@@ -1137,6 +1542,17 @@ export const model = {
       schema: ValidateAuthResultSchema,
       lifetime: "infinite" as const,
       garbageCollection: 500,
+    },
+  },
+  files: {
+    log_rows: {
+      description:
+        "Every row from one searchLogs call as JSON Lines (one row per " +
+        "line), named logs-<searchId>-rows.",
+      contentType: "application/x-ndjson",
+      lifetime: "infinite" as const,
+      garbageCollection: 2000,
+      display: false,
     },
   },
   methods: {
@@ -1174,23 +1590,60 @@ export const model = {
     },
     searchLogs: {
       description:
-        "Scoped Datadog log search: a query string + optional service/env facets over a time window, bounded result count. Returns flattened log rows.",
+        "Scoped Datadog log search over a time window. Returns selected attribute paths per row (http.status_code always), follows Datadog's cursor up to maxRows, and logs a short summary. Each call writes a uniquely named summary resource (logs-<searchId>) and a file with every row (logs-<searchId>-rows).",
       arguments: SearchLogsArgs,
       execute: async (
         args: z.infer<typeof SearchLogsArgs>,
         context: MethodContext,
       ) => {
-        const record = await runSearchLogs(realFetch, context.globalArgs, args);
-        context.logger.info("searchLogs", {
-          query: record.query,
-          resultCount: record.resultCount,
-        });
+        const { record, rows } = await runSearchLogs(
+          realFetch,
+          context.globalArgs,
+          args,
+        );
+        const tags = {
+          searchId: record.searchId,
+          resultCount: String(record.resultCount),
+        };
+        const rowsHandle = await context
+          .createFileWriter("log_rows", record.rowsDataName, { tags })
+          .writeText(rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
         const handle = await context.writeResource(
           "log_search",
-          `logs-${record.ts}`,
+          `logs-${record.searchId}`,
           record,
-          { tags: { resultCount: String(record.resultCount) } },
+          { tags },
         );
+        for (
+          const line of formatSearchSummary(record, context.definition.name)
+            .split("\n")
+        ) {
+          context.logger.info(line);
+        }
+        return { dataHandles: [handle, rowsHandle] };
+      },
+    },
+    countLogs: {
+      description:
+        "Count logs matching a query, grouped by up to 4 facets (default http.status_code; e.g. controller, status). Uses the logs aggregate endpoint, so it counts every match without fetching rows. Writes a uniquely named resource (counts-<countId>) and logs the buckets.",
+      arguments: CountLogsArgs,
+      execute: async (
+        args: z.infer<typeof CountLogsArgs>,
+        context: MethodContext,
+      ) => {
+        const record = await runCountLogs(realFetch, context.globalArgs, args);
+        const handle = await context.writeResource(
+          "log_count",
+          `counts-${record.countId}`,
+          record,
+          { tags: { countId: record.countId, total: String(record.total) } },
+        );
+        for (
+          const line of formatCountSummary(record, context.definition.name)
+            .split("\n")
+        ) {
+          context.logger.info(line);
+        }
         return { dataHandles: [handle] };
       },
     },
