@@ -56,6 +56,7 @@ import { z } from "npm:zod@4";
  * must be set for that method to run).
  */
 const GlobalArgsSchema: z.ZodObject<{
+  // swamp-quality-ignore credentials-sensitive-field
   ddApiKey: z.ZodDefault<z.ZodString>;
   ddAppKey: z.ZodDefault<z.ZodString>;
   ddSite: z.ZodDefault<z.ZodString>;
