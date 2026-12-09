@@ -5,22 +5,27 @@ import {
   assertThrows,
 } from "jsr:@std/assert@1";
 import {
+  absolutePath,
   apiBase,
   buildCorrelationNote,
   buildLogQuery,
   buildLogsBody,
   buildMonitorEventsBody,
+  buildTraceQuery,
   countShaMatches,
   ddHeaders,
   type FetchLike,
   formatSearchSummary,
+  formatTraceTimeline,
   type GhRunner,
+  liveWindowAt,
   makeRunId,
   parseAttributePaths,
   parseDeployments,
   parseErrorLogsResponse,
   parseEventsResponse,
   parseFacets,
+  parseInnerMessage,
   parseLogsResponse,
   parseMergedPrs,
   rankSuspects,
@@ -30,6 +35,7 @@ import {
   runCorrelateDeploys,
   runCountLogs,
   runErrorEvents,
+  runGetTrace,
   runMonitorContext,
   runSearchLogs,
   runValidateAuth,
@@ -121,6 +127,18 @@ Deno.test("requireCorrelateConfig: returns config when both present", () => {
       deployEnvironment: "production",
     }),
     { githubRepo: "owner/repo", deployEnvironment: "production" },
+  );
+});
+
+Deno.test("requireCorrelateConfig: rejects a repo that is not an owner/repo slug", () => {
+  assertThrows(
+    () =>
+      requireCorrelateConfig({
+        githubRepo: "acme/widgets/../../user",
+        deployEnvironment: "prod",
+      }),
+    Error,
+    "owner/repo slug",
   );
 });
 
@@ -244,7 +262,17 @@ Deno.test("parseLogsResponse: flattens v2 log rows", () => {
     service: "api",
     status: "error",
     message: "boom",
+    messageFormat: "text",
     host: "web-1",
+    error: { class: null, message: null, causes: [] },
+    appFrames: [],
+    version: null,
+    gitSha: null,
+    controller: null,
+    action: null,
+    durationMs: null,
+    sql: [],
+    traceId: null,
     attributes: { "http.status_code": null },
   });
   assertEquals(logs[1].id, "BBB");
@@ -891,14 +919,20 @@ Deno.test("formatSearchSummary: names the data and the resume cursor", () => {
     attributePaths: ["http.status_code"],
     statusCodeCounts: { "200": 9, "500": 1 },
     statusCounts: { info: 10 },
+    serviceCounts: { company_cam: 10 },
+    errorClassCounts: { "ActiveRecord::QueryCanceled": 3 },
     warnings: [],
     rowsDataName: "logs-S-rows",
+    rowsPath: "/data/logs-S-rows/1/raw",
     sample: [],
   }, "datadog");
   assert(text.includes("http.status_code: 200×9, 500×1"));
+  assert(text.includes("error.class: ActiveRecord::QueryCanceled×3"));
+  assert(!text.includes("service:"), "one service is not worth a line");
   assert(text.includes("cursor=CUR"));
   assert(text.includes('name == "logs-S-rows"'));
-  assert(text.split("\n").length < 10, "stays short");
+  assert(text.includes("jq -c . /data/logs-S-rows/1/raw"));
+  assert(text.split("\n").length < 12, "stays short");
 });
 
 // ── countLogs ─────────────────────────────────────────────────────────
@@ -1221,4 +1255,466 @@ Deno.test("runCorrelateDeploys: invalid incidentStart throws", async () => {
     Error,
     "invalid incidentStart",
   );
+});
+
+// ── nested Rails messages (synthetic fixtures, no real data) ──────────
+
+/** A synthetic Semantic Logger error line, shaped like a Rails app's. */
+function semanticLoggerMessage(): string {
+  const full = JSON.stringify({
+    application: "demo_app",
+    environment: "production",
+    level: "error",
+    file: "/Demo-App/config/initializers/error_reporter.rb",
+    named_tags: {
+      dd: {
+        env: "production",
+        service: "demo_app",
+        version: "9.9.1-0",
+        trace_id: "0a1b2c3d000000001234abcd5678ef90",
+        span_id: "42",
+      },
+    },
+    name: "Rails",
+    message: "ActionView::Template::Error: PG::QueryCanceled: timeout",
+    payload: {
+      controller: "WidgetsController",
+      action: "index",
+      path: "/widgets/7",
+      duration_ms: 1234.5,
+    },
+    exception: {
+      name: "ActionView::Template::Error",
+      message:
+        "PG::QueryCanceled: ERROR:  canceling statement due to timeout\n",
+      stack_trace: [
+        "/bundle/ruby/3.4.0/gems/activerecord-8.1/lib/pg.rb:1:in 'exec'",
+        "/Demo-App/app/models/widget.rb:12:in 'Widget.slow'",
+        "/Demo-App/app/controllers/widgets_controller.rb:5:in 'index'",
+        "/Demo-App/config/middleware/noop.rb:3:in 'call'",
+      ],
+      cause: {
+        name: "ActiveRecord::QueryCanceled",
+        message: 'PG::QueryCanceled: ERROR:  canceling\nSELECT "widgets".* ' +
+          'FROM "widgets" WHERE "widgets"."id" = 7\n',
+        stack_trace: ["/Demo-App/app/models/widget.rb:12:in 'Widget.slow'"],
+        cause: {
+          name: "PG::QueryCanceled",
+          message: "ERROR:  canceling statement due to timeout\n",
+          stack_trace: ["/bundle/gems/pg/lib/pg.rb:9:in 'exec' PADDING_FRAME"],
+        },
+      },
+    },
+  });
+  // Real lines carry raw newlines inside strings and are cut at a size limit.
+  const raw = full.replace(/\\n/g, "\n");
+  return raw.slice(0, raw.indexOf("PADDING_FRAME") + 4);
+}
+
+Deno.test("parseInnerMessage: repairs a truncated message with raw newlines", () => {
+  const msg = semanticLoggerMessage();
+  assertThrows(() => JSON.parse(msg), "fixture reproduces the jq failure");
+  const im = parseInnerMessage(msg);
+  assertEquals(im.format, "json-truncated");
+  // deno-lint-ignore no-control-regex
+  assert(!/[\x00-\x1f]/.test(im.sanitized), "no control characters left");
+  const p = im.parsed as {
+    exception: { cause: { cause: { name: string; stack_trace: string[] } } };
+  };
+  assertEquals(p.exception.cause.cause.name, "PG::QueryCanceled");
+  assertEquals(p.exception.cause.cause.stack_trace, [
+    "/bundle/gems/pg/lib/pg.rb:9:in 'exec' PADD",
+  ]);
+});
+
+Deno.test("parseInnerMessage: closes cut keys, values, and escapes", () => {
+  assertEquals(parseInnerMessage('{"a":"x","b":"abc\\u00').parsed, {
+    a: "x",
+    b: "abc",
+  });
+  assertEquals(parseInnerMessage('{"a":1,"bc').parsed, { a: 1 });
+  assertEquals(parseInnerMessage('{"a":1,"b":').parsed, { a: 1 });
+  // A number at the cut may be partial (2 of 25), so it is dropped.
+  assertEquals(parseInnerMessage('{"a":[1,2').parsed, { a: [1] });
+  const text = parseInnerMessage("boom\n\x1b[1mSELECT 1\x1b[0m\tx");
+  assertEquals(text.format, "text");
+  assertEquals(text.sanitized, "boom\\nSELECT 1\\tx");
+});
+
+Deno.test("parseLogsResponse: structured fields and attribute fallback from the nested message", () => {
+  const [row] = parseLogsResponse(
+    {
+      data: [{
+        id: "A",
+        attributes: {
+          timestamp: "t",
+          service: "demo_app",
+          status: "error",
+          message: semanticLoggerMessage(),
+          tags: ["env:production", "git.commit.sha:abcdef1234567"],
+          attributes: { user_id: 11 },
+        },
+      }],
+    },
+    parseAttributePaths(
+      "dd.trace_id,controller,http.url_details.path,error.kind,user_id",
+    ),
+  );
+  assertEquals(row.messageFormat, "json-truncated");
+  assertEquals(row.error, {
+    class: "ActionView::Template::Error",
+    message: "PG::QueryCanceled: ERROR:  canceling statement due to timeout",
+    causes: ["ActiveRecord::QueryCanceled", "PG::QueryCanceled"],
+  });
+  assertEquals(row.appFrames, [
+    "app/models/widget.rb:12:in 'Widget.slow'",
+    "app/controllers/widgets_controller.rb:5:in 'index'",
+  ]);
+  assertEquals(row.version, "9.9.1-0");
+  assertEquals(row.gitSha, "abcdef1234567");
+  assertEquals(row.controller, "WidgetsController");
+  assertEquals(row.action, "index");
+  assertEquals(row.durationMs, 1234.5);
+  assertEquals(row.sql, [
+    'SELECT "widgets".* FROM "widgets" WHERE "widgets"."id" = 7',
+  ]);
+  assertEquals(row.traceId, "0a1b2c3d000000001234abcd5678ef90");
+  assertEquals(row.attributes, {
+    "http.status_code": null,
+    "dd.trace_id": "0a1b2c3d000000001234abcd5678ef90",
+    controller: "WidgetsController",
+    "http.url_details.path": "/widgets/7",
+    "error.kind": "ActionView::Template::Error",
+    user_id: 11,
+  });
+});
+
+Deno.test("parseLogsResponse: a top-level attribute wins over the nested message", () => {
+  const [row] = parseLogsResponse(
+    {
+      data: [{
+        id: "A",
+        attributes: {
+          message: JSON.stringify({ payload: { controller: "Inner" } }),
+          attributes: { controller: "Facet" },
+        },
+      }],
+    },
+    ["controller"],
+  );
+  assertEquals(row.attributes.controller, "Facet");
+});
+
+Deno.test("parseLogsResponse: lograge exception pair, duration, and SQL", () => {
+  const lograge = '{"method":"GET","path":"/widgets/7","controller":' +
+    '"WidgetsController","action":"show","status":500,"duration":20030.44,' +
+    '"git_sha":"0123abcd","exception":["ActiveRecord::StatementInvalid",' +
+    '"PG::UndefinedColumn: ERROR:  column widgets.colour does not exist\n' +
+    'LINE 1: SELECT \\"widgets\\".\\"colour\\" FROM \\"widgets\\" LIMIT 1"]}';
+  const [row] = parseLogsResponse({
+    data: [{ id: "L", attributes: { message: lograge } }],
+  });
+  assertEquals(row.messageFormat, "json");
+  assertEquals(row.error.class, "ActiveRecord::StatementInvalid");
+  assert(row.error.message?.startsWith("PG::UndefinedColumn"));
+  assertEquals(row.controller, "WidgetsController");
+  assertEquals(row.action, "show");
+  assertEquals(row.durationMs, 20030.44);
+  assertEquals(row.gitSha, "0123abcd");
+  assertEquals(row.sql, ['SELECT "widgets"."colour" FROM "widgets" LIMIT 1']);
+});
+
+Deno.test("parseLogsResponse: plain-text error message yields class, message, SQL", () => {
+  const [row] = parseLogsResponse({
+    data: [{
+      id: "T",
+      attributes: {
+        message:
+          "PG::QueryCanceled: ERROR:  canceled\n\x1b[1mSELECT 1 FROM widgets\x1b[0m",
+      },
+    }],
+  });
+  assertEquals(row.messageFormat, "text");
+  assertEquals(
+    row.message,
+    "PG::QueryCanceled: ERROR:  canceled\\nSELECT 1 FROM widgets",
+  );
+  assertEquals(row.error.class, "PG::QueryCanceled");
+  assertEquals(row.error.message, "ERROR:  canceled\nSELECT 1 FROM widgets");
+  assertEquals(row.sql, ["SELECT 1 FROM widgets"]);
+});
+
+// ── countLogs: groupBy on a path that is not a facet ──────────────────
+
+Deno.test("runCountLogs: names the groupBy field that is not a facet and suggests one", async () => {
+  const { fetch, sent } = sequenceFetch([
+    { data: { buckets: [{ by: {}, computes: { c0: 15 } }] } },
+    { data: { buckets: [] } }, // status + error.kind together: empty
+    { data: { buckets: [{ by: { status: "error" }, computes: { c0: 15 } }] } },
+    { data: { buckets: [] } }, // error.kind alone: empty
+    { data: { buckets: [{ by: {}, computes: { c0: 15 } }] } }, // exception.name
+  ]);
+  const rec = await runCountLogs(
+    fetch,
+    g(),
+    {
+      query: "service:demo_app",
+      groupBy: "status,error.kind",
+      limit: 25,
+      lookbackMinutes: 15,
+    },
+    Date.parse("2026-07-14T12:00:00Z"),
+    () => "xyz",
+  );
+  assertEquals(rec.total, 15);
+  assertEquals(rec.buckets, []);
+  assertEquals(rec.missingFacets, ["@error.kind"]);
+  assertEquals(
+    (sent[4].group_by as Array<{ facet: string }>)[0].facet,
+    "@exception.name",
+  );
+  assertEquals(sent.length, 5, "stops probing at the first working facet");
+  assertEquals(rec.warnings.length, 1);
+  assert(rec.warnings[0].includes("groupBy error.kind returned no buckets"));
+  assert(rec.warnings[0].includes("groupBy=exception.name returns buckets"));
+  assert(rec.warnings[0].includes("searchLogs with attributes=error.kind"));
+});
+
+Deno.test("runCountLogs: no probing when buckets come back", async () => {
+  const { fetch, sent } = sequenceFetch([
+    { data: { buckets: [{ by: {}, computes: { c0: 3 } }] } },
+    { data: { buckets: [{ by: { status: "error" }, computes: { c0: 3 } }] } },
+  ]);
+  const rec = await runCountLogs(fetch, g(), {
+    query: "q",
+    groupBy: "status",
+    limit: 25,
+  });
+  assertEquals(sent.length, 2);
+  assertEquals(rec.missingFacets, []);
+  assertEquals(rec.warnings, []);
+});
+
+// ── getTrace ──────────────────────────────────────────────────────────
+
+Deno.test("buildTraceQuery: matches hex and decimal forms in every location", () => {
+  // Expected decimal computed independently: int("1234abcd5678ef90", 16).
+  const q = buildTraceQuery("0A1B2C3D000000001234ABCD5678EF90");
+  for (
+    const part of [
+      "trace_id:0a1b2c3d000000001234abcd5678ef90",
+      "@dd.trace_id:0a1b2c3d000000001234abcd5678ef90",
+      '"0a1b2c3d000000001234abcd5678ef90"',
+      "trace_id:1311862289879068560",
+      "@dd.trace_id:1311862289879068560",
+    ]
+  ) assert(q.includes(part), part);
+  // format(1311768467294899695, "016x") == "1234567890abcdef"
+  const d = buildTraceQuery("dd.trace_id:1311768467294899695");
+  assert(d.includes("@dd.trace_id:1311768467294899695"));
+  assert(d.includes("trace_id:1234567890abcdef"));
+  // 16 decimal digits read as decimal, not hex:
+  // format(1234567890123456, "016x") == "000462d53c8abac0"
+  assert(buildTraceQuery("1234567890123456").includes("000462d53c8abac0"));
+  assertThrows(() => buildTraceQuery("not-a-trace"), Error, "traceId");
+});
+
+Deno.test("runGetTrace: searches across services over 24h and counts services", async () => {
+  const now = Date.parse("2026-07-14T12:00:00Z");
+  const { fetch, sent } = sequenceFetch([{
+    data: [
+      ddLog("B", "error", {}),
+      {
+        id: "W",
+        attributes: { timestamp: "t0", service: "worker", status: "info" },
+      },
+    ],
+  }]);
+  const { record, rows } = await runGetTrace(
+    fetch,
+    g(),
+    {
+      traceId: "0a1b2c3d000000001234abcd5678ef90",
+      maxRows: 1000,
+      sampleSize: 5,
+      lookbackMinutes: 1440,
+    },
+    now,
+    () => "abc",
+  );
+  const body = sent[0] as {
+    filter: { query: string; from: string };
+    page: { limit: number };
+  };
+  assert(body.filter.query.startsWith("(trace_id:0a1b2c3d"));
+  assert(!body.filter.query.includes("service:"), "not scoped to a service");
+  assertEquals(body.filter.from, "2026-07-13T12:00:00.000Z");
+  assertEquals(body.page.limit, 1000);
+  assertEquals(rows.length, 2);
+  assertEquals(record.serviceCounts, { company_cam: 1, worker: 1 });
+});
+
+Deno.test("formatTraceTimeline: oldest first, with controller and error", () => {
+  const [a, b] = parseLogsResponse({
+    data: [
+      {
+        id: "2",
+        attributes: {
+          timestamp: "2026-01-01T00:00:02Z",
+          service: "api",
+          status: "error",
+          message: "Foo::Bar: nope",
+        },
+      },
+      {
+        id: "1",
+        attributes: {
+          timestamp: "2026-01-01T00:00:01Z",
+          service: "web",
+          status: "info",
+          attributes: { controller: "WidgetsController", action: "show" },
+        },
+      },
+    ],
+  });
+  const lines = formatTraceTimeline([a, b]).split("\n");
+  assertEquals(
+    lines[1],
+    "  2026-01-01T00:00:01Z web info WidgetsController#show",
+  );
+  assertEquals(lines[2], "  2026-01-01T00:00:02Z api error Foo::Bar");
+});
+
+// ── rows file path ────────────────────────────────────────────────────
+
+Deno.test("absolutePath: resolves a repo-relative data path", () => {
+  assertEquals(
+    absolutePath(".swamp/data/x/1/raw", "/repo"),
+    "/repo/.swamp/data/x/1/raw",
+  );
+  assertEquals(
+    absolutePath("../../.swamp-local/x/1/raw", "/Users/me/git/repo"),
+    "/Users/me/.swamp-local/x/1/raw",
+  );
+  assertEquals(absolutePath("/abs/raw", "/repo"), "/abs/raw");
+  assertEquals(absolutePath("./d/raw", "/a 100%/repo"), "/a 100%/repo/d/raw");
+});
+
+// ── correlateDeploys: which commit was live at a time ─────────────────
+
+Deno.test("liveWindowAt: live from success until inactive", () => {
+  const statuses = [
+    { state: "inactive", createdAt: "2026-07-14T03:00:00Z" },
+    { state: "success", createdAt: "2026-07-14T01:00:00Z" },
+  ];
+  assertEquals(liveWindowAt(statuses, Date.parse("2026-07-14T02:00:00Z")), {
+    liveSince: "2026-07-14T01:00:00Z",
+    replacedAt: "2026-07-14T03:00:00Z",
+  });
+  assertEquals(
+    liveWindowAt(statuses, Date.parse("2026-07-14T00:30:00Z")),
+    null,
+  );
+  assertEquals(
+    liveWindowAt(statuses, Date.parse("2026-07-14T03:00:00Z")),
+    null,
+  );
+  assertEquals(
+    liveWindowAt(
+      [{ state: "failure", createdAt: "2026-07-14T01:00:00Z" }],
+      Date.parse("2026-07-14T02:00:00Z"),
+    ),
+    null,
+  );
+});
+
+Deno.test("runCorrelateDeploys: liveDeploy skips a deployment still rolling out", async () => {
+  // newer (created 01:36) only succeeded at 01:53, so at 01:45 the older
+  // deployment (success 01:11, inactive 01:53) was still serving.
+  const statuses: Record<string, unknown[]> = {
+    "30": [
+      { state: "success", created_at: "2026-07-14T01:53:13Z" },
+    ],
+    "20": [
+      { state: "inactive", created_at: "2026-07-14T01:53:13Z" },
+      { state: "success", created_at: "2026-07-14T01:11:56Z" },
+    ],
+  };
+  const gh: GhRunner = (args) => {
+    const m = /deployments\/(\d+)\/statuses/.exec(args[1] ?? "");
+    if (m) {
+      return Promise.resolve({
+        ok: true,
+        stdout: JSON.stringify(statuses[m[1]]),
+      });
+    }
+    if (args[0] === "api") {
+      return Promise.resolve({
+        ok: true,
+        stdout: JSON.stringify([
+          { id: 30, sha: "newer00", created_at: "2026-07-14T01:36:10Z" },
+          { id: 20, sha: "older00", created_at: "2026-07-14T00:56:05Z" },
+        ]),
+      });
+    }
+    return Promise.resolve({
+      ok: true,
+      stdout: JSON.stringify([{
+        number: 7,
+        title: "Widget tweak",
+        author: { login: "dev" },
+        mergedAt: "2026-07-14T00:40:00Z",
+        mergeCommit: { oid: "older00" },
+      }]),
+    });
+  };
+  const rec = await runCorrelateDeploys(gh, g(), {
+    incidentStart: "2026-07-14T01:45:00Z",
+    windowMinutes: 180,
+    maxDeploys: 50,
+    maxPrs: 50,
+  });
+  assertEquals(rec.liveDeploy, {
+    sha: "older00",
+    deploymentId: 20,
+    createdAt: "2026-07-14T00:56:05Z",
+    liveSince: "2026-07-14T01:11:56Z",
+    replacedAt: "2026-07-14T01:53:13Z",
+    basis: "status",
+    prNumber: 7,
+    prTitle: "Widget tweak",
+  });
+});
+
+Deno.test("runCorrelateDeploys: pages deployments past 100 and explains a missing liveDeploy", async () => {
+  const calls: string[] = [];
+  const page = (n: number, start: number) =>
+    Array.from({ length: n }, (_, i) => ({
+      sha: `s${start + i}`,
+      created_at: new Date(
+        Date.parse("2026-07-20T00:00:00Z") - (start + i) * 60_000,
+      )
+        .toISOString(),
+    }));
+  const gh: GhRunner = (args) => {
+    if (args[0] === "api") {
+      calls.push(args[1]);
+      const stdout = args[1].includes("&page=1") ? page(100, 0) : page(20, 100);
+      return Promise.resolve({ ok: true, stdout: JSON.stringify(stdout) });
+    }
+    return Promise.resolve({ ok: true, stdout: "[]" });
+  };
+  const rec = await runCorrelateDeploys(gh, g(), {
+    incidentStart: "2026-07-01T00:00:00Z",
+    windowMinutes: 180,
+    maxDeploys: 150,
+    maxPrs: 50,
+  });
+  assertEquals(calls.length, 2);
+  assert(calls[0].includes("per_page=100&page=1"));
+  assert(calls[1].includes("per_page=100&page=2"));
+  assertEquals(rec.deployCount, 120);
+  assertEquals(rec.liveDeploy, null);
+  assert(rec.note.includes("incidentStart is before the oldest"));
+  assert(rec.note.includes("raise maxDeploys"));
 });

@@ -7,7 +7,7 @@ A read-only incident-context layer over the [Datadog](https://www.datadoghq.com)
 API and GitHub, for [swamp](https://swamp.club). When an incident is firing,
 an agent (or a workflow) needs queryable context fast: what the monitor says,
 what the logs show, what errors a service is throwing, and — crucially — which
-recent change is the likely cause. This model provides six read-only methods
+recent change is the likely cause. This model provides seven read-only methods
 that answer those questions and persist every answer as a typed swamp resource,
 so downstream CEL / `data.latest()` consumers can read individual fields.
 
@@ -31,8 +31,8 @@ swamp model create datadog --type @mgreten/datadog-readonly
 
 ### Datadog credentials (vault-wired)
 
-The Datadog-calling methods (`validateAuth`, `searchLogs`, `countLogs`,
-`errorEvents`, `monitorContext`) need two Datadog credentials:
+The Datadog-calling methods (`validateAuth`, `searchLogs`, `getTrace`,
+`countLogs`, `errorEvents`, `monitorContext`) need two Datadog credentials:
 
 - an **org API Key** (the `DD-API-KEY` header), and
 - a **scoped Application Key** (the `DD-APPLICATION-KEY` header) with only these
@@ -92,7 +92,7 @@ Return custom attributes, page through up to 5000 rows, and keep stdout small:
 
 ```sh
 swamp model method run datadog searchLogs --literal-inputs \
-  --input 'query=@user_id:2070906 service:company_cam' \
+  --input 'query=@user_id:12345 service:web-api' \
   --input 'attributes=user_id,controller,action,http.url_details.path,payload.params' \
   --input from=2026-12-01T00:00:00Z --input to=2026-12-08T00:00:00Z \
   --input maxRows=5000 --skip-reports --json
@@ -102,8 +102,23 @@ Count logs by status code and controller instead of fetching rows:
 
 ```sh
 swamp model method run datadog countLogs --literal-inputs \
-  --input 'query=@user_id:2070906 service:company_cam' \
+  --input 'query=@user_id:12345 service:web-api' \
   --input groupBy=http.status_code,controller --input lookbackMinutes=1440
+```
+
+Find every log of one trace, across services, in the last 24 hours:
+
+```sh
+swamp model method run datadog getTrace \
+  --input traceId=0a1b2c3d000000001234abcd5678ef90 --skip-reports
+```
+
+Find the commit that was live in production at a moment:
+
+```sh
+swamp model method run datadog correlateDeploys \
+  --input incidentStart=2026-12-08T22:39:34Z --skip-reports --json \
+  | jq '.dataArtifacts[0].attributes.liveDeploy'
 ```
 
 ### Queries that start with `@`
@@ -170,17 +185,47 @@ each other:
 
 - `logs-<searchId>` (`log_search` resource): the effective query, window,
   `resultCount`, `pages`, `truncated`, `nextCursor`, `statusCodeCounts`,
-  `statusCounts`, Datadog `warnings`, `rowsDataName`, and a short `sample`.
-- `logs-<searchId>-rows` (`log_rows` file, JSON Lines): every row. Each row has
-  `id`, `timestamp`, `service`, `status`, `message`, `host`, and `attributes`,
-  which maps each requested path to its value (`null` when absent). Dotted paths
-  such as `http.url_details.path` read nested objects; `payload.params` returns
-  the whole object.
+  `statusCounts`, `serviceCounts`, `errorClassCounts`, Datadog `warnings`,
+  `rowsDataName`, `rowsPath` (the rows file's absolute path), and a short
+  `sample`.
+- `logs-<searchId>-rows` (`log_rows` file, **JSON Lines**: one object per line,
+  not an array): every row.
 
-The run log prints a short summary with the counts and the exact commands to
-read both records:
+### Row fields
+
+Rails apps often log a nested JSON message (Semantic Logger or lograge) that
+Datadog leaves as text, because it holds raw newlines or was cut at the size
+limit. `searchLogs` parses it tolerantly: control characters are escaped, ANSI
+colors dropped, and a cut-off object is closed at its last complete value.
+Each row has:
+
+| Field           | Meaning                                                                                       |
+| --------------- | --------------------------------------------------------------------------------------------- |
+| `message`       | The raw message, control characters escaped (`\n`), safe for `jq`.                            |
+| `messageFormat` | `json`, `json-truncated` (cut short and repaired), or `text`.                                 |
+| `error`         | `{ class, message, causes }`: the exception class and message, and the cause chain's classes. |
+| `appFrames`     | Up to 5 stack frames under `app/` (gems dropped), deploy prefix removed.                      |
+| `version`       | Release version, such as `1.2.345-0` (`named_tags.dd.version`).                               |
+| `gitSha`        | `git.commit.sha` when the log carries one.                                                    |
+| `controller`    | Rails controller, from the attributes or the message `payload`.                               |
+| `action`        | Rails action.                                                                                 |
+| `durationMs`    | Request duration in milliseconds.                                                             |
+| `sql`           | Up to 3 SQL statements found in the error, its causes, or the message.                        |
+| `traceId`       | The Datadog trace id, for `getTrace`.                                                         |
+| `attributes`    | Each requested path mapped to its value (`null` when absent).                                 |
+
+A requested attribute missing at the top level is read from the nested message,
+also under `payload.` and `named_tags.`, with aliases: `dd.trace_id` and
+`trace_id` read `named_tags.dd.trace_id`, `error.kind` reads `exception.name`,
+`http.url_details.path` reads `payload.path`, and `version` reads
+`named_tags.dd.version`. Dotted paths such as `http.url_details.path` read
+nested objects; `payload.params` returns the whole object.
+
+The run log prints a short summary with the counts, the error classes, the
+rows file's absolute path, and a `jq` hint. The path works from any directory:
 
 ```sh
+jq -c '{timestamp, service, error: .error.class, appFrames, sql}' /abs/path/logs-<searchId>-rows/1/raw
 swamp data query 'modelName == "datadog" && name == "logs-<searchId>-rows"' --select content | jq -c 'select(.attributes["http.status_code"] >= 400)'
 ```
 
@@ -192,6 +237,23 @@ hand. Add `--skip-reports` to `--json` runs to keep the output to a few KB.
 A query that matches every attribute with a wildcard, such as `*:*12345*`, can
 time out with 408. Search one attribute (`@user_id:12345`), add `service:`, or
 shorten the window; the 408 error says the same.
+
+## Method: getTrace
+
+Finds every log of one trace across services. The query matches the id as the
+reserved `trace_id`, as `@dd.trace_id`, and as text inside a nested message, in
+both its 128-bit hex and 64-bit decimal forms. It writes the same two records
+as `searchLogs` and logs an oldest-first timeline.
+
+| Argument          | Type   | Default | Notes                                                              |
+| ----------------- | ------ | ------- | ------------------------------------------------------------------ |
+| `traceId`         | string | —       | A row's `traceId`, `trace_id`, or `dd.trace_id` (hex or decimal).  |
+| `env`             | string | —       | Optional env facet.                                                |
+| `attributes`      | string | —       | As in `searchLogs`.                                                |
+| `maxRows`         | int    | `1000`  | Total rows across pages (max 10000).                               |
+| `sampleSize`      | int    | `5`     | Rows copied into the summary resource.                             |
+| `from` / `to`     | string | —       | ISO 8601 window.                                                   |
+| `lookbackMinutes` | int    | `1440`  | Minutes before `to` / now.                                         |
 
 ## Method: countLogs
 
@@ -211,6 +273,13 @@ the volume and fetches no rows.
 It writes `counts-<countId>` (`log_count` resource) with `total`, `buckets`
 (`{ key, count }`), and `otherCount` (logs without the facet or past the bucket
 limit), and prints the buckets in the run log.
+
+Datadog returns no buckets for a `groupBy` path that is not a log facet, and
+one such path empties a multi-facet `groupBy`. When logs match but no buckets
+come back, `countLogs` finds which field is missing, lists it in
+`missingFacets`, and adds a warning that names a related facet that does return
+buckets, if one exists (such as `exception.name` for `error.kind`), and
+suggests `searchLogs attributes=<field>`, which reads it per row.
 
 ## Method: errorEvents
 
@@ -239,8 +308,20 @@ Proxies an error-tracking view through the v2 logs-search endpoint: it forces
 | -------------- | ------ | ------- | ------------------------------------------------------------ |
 | `incidentStart`| string | —       | ISO 8601 incident start (required). Suspects deployed ≤ this. |
 | `windowMinutes`| int    | `180`   | How far before the incident to consider a deploy.            |
-| `maxDeploys`   | int    | `50`    | Recent deployments to pull (max 200).                        |
+| `maxDeploys`   | int    | `50`    | Recent deployments to pull, in pages of 100 (max 1000).      |
 | `maxPrs`       | int    | `50`    | Recent merged PRs to pull (max 200).                         |
+
+### Which commit was live at a moment (`liveDeploy`)
+
+A deployment goes live when GitHub records its `success` status, often 15 to 40
+minutes after it is created, and stops when a later one marks it `inactive`.
+So the newest deployment created before a moment may still have been rolling
+out. `liveDeploy` reads deployment statuses for the deployments created before
+`incidentStart`, newest first, and returns the one serving at that moment:
+`sha`, `deploymentId`, `liveSince`, `replacedAt`, the matching PR, and `basis`
+(`status`, or `created_at` when the repo records no statuses). When
+`incidentStart` is older than every deployment fetched, `liveDeploy` is null
+and `note` says to raise `maxDeploys`.
 
 ### correlateDeploys diagnostics (`deploy_correlation` resource)
 

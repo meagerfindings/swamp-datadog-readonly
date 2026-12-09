@@ -123,7 +123,11 @@ type MethodContext = {
     specName: string,
     instanceName: string,
     overrides?: { tags?: Record<string, string> },
-  ) => { writeText: (text: string) => Promise<Record<string, unknown>> };
+  ) => {
+    getFilePath: () => string | Promise<string>;
+    finalize: () => Promise<Record<string, unknown>>;
+  };
+  repoDir: string;
   definition: { name: string };
   modelType: string;
   modelId: string;
@@ -152,8 +156,14 @@ export type GhRunner = (
   args: string[],
 ) => Promise<{ ok: true; stdout: string } | { ok: false; error: string }>;
 
-/** The real `gh` CLI runner (shells out via Deno.Command). */
+/**
+ * The real `gh` CLI runner. correlateDeploys needs GitHub Deployments and
+ * merged PRs, which only `gh` reads with the host's GitHub login. Arguments go
+ * to `gh` as an array (no shell); the repo slug is validated and the
+ * environment URL-encoded before they reach it.
+ */
 export const realGh: GhRunner = async (args) => {
+  // swamp-quality-ignore deno-command
   const cmd = new Deno.Command("gh", {
     args,
     stdout: "piped",
@@ -215,6 +225,11 @@ export function requireCorrelateConfig(
         missing.join(" and ")
       } on the instance globalArguments (e.g. githubRepo: owner/repo, ` +
         `deployEnvironment: production).`,
+    );
+  }
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(g.githubRepo)) {
+    throw new Error(
+      `@mgreten/datadog-readonly: githubRepo must be an owner/repo slug, got: ${g.githubRepo}`,
     );
   }
   return { githubRepo: g.githubRepo, deployEnvironment: g.deployEnvironment };
@@ -320,6 +335,7 @@ export function resolveWindow(
 
 /** A GitHub Deployment row (subset used for correlation). */
 export type DeployRow = {
+  id?: number | null;
   sha: string;
   createdAt: string;
   ref: string;
@@ -495,15 +511,130 @@ export function buildCorrelationNote(d: {
 /** Parse `gh api .../deployments` JSON into {@link DeployRow}s. */
 export function parseDeployments(stdout: string): DeployRow[] {
   const raw = JSON.parse(stdout) as Array<
-    { sha?: string; created_at?: string; ref?: string }
+    { id?: number; sha?: string; created_at?: string; ref?: string }
   >;
   return raw
     .filter((d) => typeof d.sha === "string")
     .map((d) => ({
+      id: typeof d.id === "number" ? d.id : null,
       sha: d.sha as string,
       createdAt: d.created_at ?? "",
       ref: d.ref ?? "",
     }));
+}
+
+/** One GitHub deployment status (success, inactive, failure, ...). */
+export type DeployStatus = { state: string; createdAt: string };
+
+/** Parse `gh api .../deployments/<id>/statuses` JSON. */
+export function parseDeploymentStatuses(stdout: string): DeployStatus[] {
+  const raw = JSON.parse(stdout) as Array<
+    { state?: string; created_at?: string }
+  >;
+  return raw.map((s) => ({
+    state: s.state ?? "",
+    createdAt: s.created_at ?? "",
+  }));
+}
+
+/**
+ * When one deployment served traffic, judged at `atMs`: live from its first
+ * `success` status until the next `inactive` / `failure` / `error` status.
+ * Null when it had not succeeded by `atMs` (still deploying, or failed) or was
+ * already replaced by then.
+ */
+export function liveWindowAt(
+  statuses: DeployStatus[],
+  atMs: number,
+): { liveSince: string; replacedAt: string | null } | null {
+  const timed = statuses
+    .map((s) => ({ ...s, ms: Date.parse(s.createdAt) }))
+    .filter((s) => !Number.isNaN(s.ms))
+    .sort((a, b) => a.ms - b.ms);
+  const success = timed.find((s) => s.state === "success" && s.ms <= atMs);
+  if (!success) return null;
+  const end = timed.find((s) =>
+    s.ms > success.ms && ["inactive", "failure", "error"].includes(s.state)
+  );
+  if (end && end.ms <= atMs) return null;
+  return { liveSince: success.createdAt, replacedAt: end?.createdAt ?? null };
+}
+
+/** The deployment serving production at a moment, from deployment statuses. */
+export type LiveDeploy = {
+  sha: string;
+  deploymentId: number | null;
+  createdAt: string;
+  liveSince: string | null;
+  replacedAt: string | null;
+  basis: "status" | "created_at";
+  prNumber: number | null;
+  prTitle: string | null;
+};
+
+/** Deployments whose statuses are read before giving up on a live match. */
+const MAX_STATUS_CHECKS = 10;
+
+/**
+ * Find the deployment that was live at `atMs`. A deployment goes live when it
+ * reports `success`, often 15-40 minutes after it is created, so the newest
+ * deployment created before `atMs` may still have been rolling out. Walks
+ * deployments created at or before `atMs`, newest first, and returns the
+ * first whose status history says it was serving then. Falls back to the
+ * newest created one (basis `created_at`) when no deployment has statuses.
+ */
+export async function findLiveDeploy(
+  gh: GhRunner,
+  githubRepo: string,
+  deploys: DeployRow[],
+  prs: PrRow[],
+  atMs: number,
+): Promise<LiveDeploy | null> {
+  const candidates = deploys
+    .filter((d) => {
+      const ms = Date.parse(d.createdAt);
+      return !Number.isNaN(ms) && ms <= atMs;
+    })
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+  const pr = (sha: string) => prs.find((p) => p.mergeSha === sha) ?? null;
+  const build = (
+    d: DeployRow,
+    live: { liveSince: string | null; replacedAt: string | null },
+    basis: LiveDeploy["basis"],
+  ): LiveDeploy => ({
+    sha: d.sha,
+    deploymentId: d.id ?? null,
+    createdAt: d.createdAt,
+    ...live,
+    basis,
+    prNumber: pr(d.sha)?.number ?? null,
+    prTitle: pr(d.sha)?.title ?? null,
+  });
+  let sawStatuses = false;
+  for (const d of candidates.slice(0, MAX_STATUS_CHECKS)) {
+    if (d.id == null) continue;
+    const res = await gh([
+      "api",
+      `repos/${githubRepo}/deployments/${d.id}/statuses?per_page=100`,
+    ]);
+    if (!res.ok) {
+      throw new Error(
+        `@mgreten/datadog-readonly: gh deployment statuses fetch failed: ${res.error}`,
+      );
+    }
+    const statuses = parseDeploymentStatuses(res.stdout);
+    if (statuses.length > 0) sawStatuses = true;
+    const live = liveWindowAt(statuses, atMs);
+    if (live) return build(d, live, "status");
+  }
+  if (!sawStatuses && candidates.length > 0) {
+    return build(
+      candidates[0],
+      { liveSince: null, replacedAt: null },
+      "created_at",
+    );
+  }
+  return null;
 }
 
 /** Parse `gh pr list --json ...` JSON into {@link PrRow}s. */
@@ -548,17 +679,51 @@ const MonitorContextResultSchema = z.object({
   eventCount: z.number().int(),
 }).passthrough();
 
-/** One searchLogs row: reserved fields plus the requested attribute paths. */
+/**
+ * One searchLogs row: reserved fields, structured fields read from the
+ * attributes and the nested Rails JSON message, and the requested paths.
+ */
 const LogRowSchema = z.object({
   id: z.string(),
   timestamp: z.string(),
   service: z.string(),
   status: z.string(),
-  message: z.string(),
+  message: z.string().describe(
+    "The raw message with control characters escaped (\\n) and ANSI colors removed.",
+  ),
+  messageFormat: z.enum(["json", "json-truncated", "text"]).describe(
+    "json: the message is nested JSON; json-truncated: nested JSON cut short " +
+      "and repaired to parse; text: plain text.",
+  ),
   host: z.string(),
+  error: z.object({
+    class: z.string().nullable(),
+    message: z.string().nullable(),
+    causes: z.array(z.string()).describe(
+      "Cause exception classes, outermost first.",
+    ),
+  }),
+  appFrames: z.array(z.string()).describe(
+    "Top stack frames under app/ (gems dropped), deploy prefix removed.",
+  ),
+  version: z.string().nullable().describe(
+    "Release version (named_tags.dd.version / version).",
+  ),
+  gitSha: z.string().nullable().describe(
+    "git.commit.sha when the log carries one.",
+  ),
+  controller: z.string().nullable(),
+  action: z.string().nullable(),
+  durationMs: z.number().nullable(),
+  sql: z.array(z.string()).describe(
+    "SQL statements found in the log, up to 3.",
+  ),
+  traceId: z.string().nullable(),
   attributes: z.record(z.string(), z.unknown()).describe(
     "Requested attribute paths (without @) mapped to their values; null when " +
-      "the log lacks the path. Always includes http.status_code.",
+      "the log lacks the path. A path missing at the top level is read from " +
+      "the nested message (also under payload. and named_tags.). Always " +
+      "includes http.status_code.",
   ),
 });
 export type LogRow = z.infer<typeof LogRowSchema>;
@@ -589,9 +754,18 @@ const SearchLogsResultSchema = z.object({
   statusCounts: z.record(z.string(), z.number().int()).describe(
     "Row counts by log status (info, warn, error, ...) across all rows.",
   ),
+  serviceCounts: z.record(z.string(), z.number().int()).describe(
+    "Row counts by service across all rows.",
+  ),
+  errorClassCounts: z.record(z.string(), z.number().int()).describe(
+    "Row counts by parsed error.class, top 10, rows without one left out.",
+  ),
   warnings: z.array(z.string()),
   rowsDataName: z.string().describe(
     "Name of the log_rows file holding every row as JSON Lines.",
+  ),
+  rowsPath: z.string().nullable().describe(
+    "Absolute path of the log_rows file (JSON Lines: read with jq -c . <path>).",
   ),
   sample: z.array(LogRowSchema).describe(
     "The first few rows, messages cut to 300 characters.",
@@ -615,6 +789,10 @@ const CountLogsResultSchema = z.object({
   })),
   otherCount: z.number().int().describe(
     "total minus the listed buckets: logs lacking the facet or past the limit.",
+  ),
+  missingFacets: z.array(z.string()).describe(
+    "groupBy facets that returned no buckets while logs matched: not facets " +
+      "in Datadog. warnings holds a hint for each.",
   ),
   warnings: z.array(z.string()),
 }).passthrough();
@@ -669,6 +847,26 @@ const CorrelateDeploysResultSchema = z.object({
   note: z.string().describe(
     "Non-empty when the result smells under-fetched (a fetch hit its cap, or " +
       "zero SHA matches while both scans were non-empty). Empty when healthy.",
+  ),
+  liveDeploy: z.object({
+    sha: z.string(),
+    deploymentId: z.number().int().nullable(),
+    createdAt: z.string(),
+    liveSince: z.string().nullable().describe(
+      "When the deployment reported success (began serving).",
+    ),
+    replacedAt: z.string().nullable().describe(
+      "When it went inactive (replaced); null if still live.",
+    ),
+    basis: z.enum(["status", "created_at"]).describe(
+      "status: read from deployment statuses; created_at: no statuses, so the " +
+        "newest deployment created before incidentStart (may be wrong).",
+    ),
+    prNumber: z.number().int().nullable(),
+    prTitle: z.string().nullable(),
+  }).nullable().describe(
+    "The deployment serving at incidentStart, from GitHub deployment statuses " +
+      "(success → inactive), not just the newest created deployment.",
   ),
   suspects: z.array(z.object({
     sha: z.string(),
@@ -761,6 +959,27 @@ const CountLogsArgs = z.object({
   ...WindowArgs,
 });
 
+/** Argument schema for `getTrace`. */
+const GetTraceArgs = z.object({
+  traceId: z.string().describe(
+    "Trace id from a row's traceId, trace_id, or dd.trace_id: 128-bit hex " +
+      "(0a1b2c3d...) or 64-bit decimal.",
+  ),
+  env: z.string().optional().describe(
+    "Optional env facet (added to the query as env:<v>).",
+  ),
+  attributes: SearchLogsArgs.shape.attributes,
+  maxRows: z.number().int().positive().max(10000).default(1000).describe(
+    "Total rows to fetch across pages (default 1000, max 10000).",
+  ),
+  sampleSize: SearchLogsArgs.shape.sampleSize,
+  from: WindowArgs.from,
+  to: WindowArgs.to,
+  lookbackMinutes: z.number().int().positive().default(1440).describe(
+    "Minutes before 'to' (or now). Default 1440 (24h).",
+  ),
+});
+
 /** Argument schema for `errorEvents`. */
 const ErrorEventsArgs = z.object({
   service: z.string().describe("Service to pull error events for."),
@@ -774,13 +993,15 @@ const ErrorEventsArgs = z.object({
 /** Argument schema for `correlateDeploys`. */
 const CorrelateDeploysArgs = z.object({
   incidentStart: z.string().describe(
-    "Incident start time (ISO 8601). Suspects are deploys before this.",
+    "Incident start time (ISO 8601). Suspects are deploys before this; " +
+      "liveDeploy is the deployment serving at this moment.",
   ),
   windowMinutes: z.number().int().positive().default(180).describe(
     "How far before incidentStart to consider a deploy a suspect. Default 180.",
   ),
-  maxDeploys: z.number().int().positive().max(200).default(50).describe(
-    "How many recent deployments to pull from GitHub. Default 50.",
+  maxDeploys: z.number().int().positive().max(1000).default(50).describe(
+    "How many recent deployments to pull from GitHub (pages of 100). Default " +
+      "50; raise it when incidentStart is days back so liveDeploy can be found.",
   ),
   maxPrs: z.number().int().positive().max(200).default(50).describe(
     "How many recent merged PRs to pull from GitHub. Default 50.",
@@ -864,13 +1085,18 @@ const BARE_FACETS = new Set([
   "trace_id",
 ]);
 
+/** `controller` → `@controller`; reserved names such as `status` stay bare. */
+function toFacet(path: string): string {
+  return BARE_FACETS.has(path) ? path : `@${path}`;
+}
+
 /** Turn `controller` / `@controller` / `status` into Datadog facet names. */
 export function parseFacets(input: string): string[] {
   const facets = input
     .split(/[,\s]+/)
     .map((f) => f.trim().replace(/^\\?@/, ""))
     .filter((f) => f.length > 0)
-    .map((f) => BARE_FACETS.has(f) ? f : `@${f}`);
+    .map(toFacet);
   if (facets.length === 0) {
     throw new Error("@mgreten/datadog-readonly: groupBy needs a facet name");
   }
@@ -919,6 +1145,346 @@ export function makeRunId(
   return `${compact}-${rand()}`;
 }
 
+/** ANSI color / cursor escape sequences (Rails colors its SQL logs). */
+// deno-lint-ignore no-control-regex
+const ANSI_RE = /\x1b\[[0-?]*[ -\/]*[@-~]/g;
+
+/** JSON escape for one control character, e.g. a newline becomes `\n`. */
+function escapeControl(ch: string): string {
+  if (ch === "\n") return "\\n";
+  if (ch === "\r") return "\\r";
+  if (ch === "\t") return "\\t";
+  return `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`;
+}
+
+/** The result of reading a log message that may hold nested JSON. */
+export type InnerMessage = {
+  /** The message without control characters, safe to pipe into jq. */
+  sanitized: string;
+  /** The message as an object when it is JSON, repaired when cut short. */
+  parsed: Record<string, unknown> | null;
+  /** `json`, `json-truncated` (repaired), or `text`. */
+  format: "json" | "json-truncated" | "text";
+};
+
+/**
+ * Read a log message that is often nested Rails JSON (Semantic Logger or
+ * lograge), which Datadog leaves as text when it holds raw newlines inside
+ * strings or is cut at the size limit. Control characters inside strings are
+ * escaped, ANSI colors dropped, and a truncated object is closed at the last
+ * complete value (keeping a cut-off string value) so it still parses.
+ */
+export function parseInnerMessage(message: string): InnerMessage {
+  const text = message.replace(ANSI_RE, "");
+  if (!text.trimStart().startsWith("{")) {
+    // deno-lint-ignore no-control-regex
+    const sanitized = text.replace(/[\x00-\x1f\x7f]/g, escapeControl);
+    return { sanitized, parsed: null, format: "text" };
+  }
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  let stringIsKey = false;
+  let expectKey = false;
+  let stack = "";
+  let safeLen = 0;
+  let safeStack = "";
+  const markSafe = () => {
+    safeLen = out.length;
+    safeStack = stack;
+  };
+  for (const ch of text) {
+    const code = ch.charCodeAt(0);
+    const control = code < 0x20 || code === 0x7f;
+    if (inString) {
+      if (escaped) {
+        out += control ? escapeControl(ch).slice(1) : ch;
+        escaped = false;
+      } else if (ch === "\\") {
+        out += ch;
+        escaped = true;
+      } else if (ch === '"') {
+        out += ch;
+        inString = false;
+        if (!stringIsKey) markSafe();
+      } else {
+        out += control ? escapeControl(ch) : ch;
+      }
+      continue;
+    }
+    if (control) {
+      out += " ";
+      continue;
+    }
+    out += ch;
+    if (ch === '"') {
+      inString = true;
+      stringIsKey = expectKey && stack.endsWith("{");
+    } else if (ch === "{" || ch === "[") {
+      stack += ch;
+      expectKey = ch === "{";
+      markSafe();
+    } else if (ch === "}" || ch === "]") {
+      stack = stack.slice(0, -1);
+      expectKey = false;
+      markSafe();
+    } else if (ch === ",") {
+      safeLen = out.length - 1;
+      safeStack = stack;
+      expectKey = stack.endsWith("{");
+    } else if (ch === ":") {
+      expectKey = false;
+    }
+  }
+  const asObject = (s: string): Record<string, unknown> | null => {
+    try {
+      const v = JSON.parse(s);
+      return v && typeof v === "object" && !Array.isArray(v) ? v : null;
+    } catch {
+      return null;
+    }
+  };
+  const closers = (s: string) =>
+    [...s].reverse().map((c) => c === "{" ? "}" : "]").join("");
+  const whole = asObject(out);
+  if (whole) return { sanitized: out, parsed: whole, format: "json" };
+  // Cut off inside a string value: close it so the partial value survives.
+  if (inString && !stringIsKey) {
+    // Drop a dangling `\` or partial `\uXX` escape before closing the string.
+    let body = escaped ? out.slice(0, -1) : out;
+    const partialU = /(\\+)u[0-9a-fA-F]{0,3}$/.exec(body);
+    if (partialU && partialU[1].length % 2 === 1) {
+      body = body.slice(0, partialU.index + partialU[1].length - 1);
+    }
+    const repaired = asObject(`${body}"${closers(stack)}`);
+    if (repaired) {
+      return { sanitized: out, parsed: repaired, format: "json-truncated" };
+    }
+  }
+  const repaired = asObject(out.slice(0, safeLen) + closers(safeStack));
+  return repaired
+    ? { sanitized: out, parsed: repaired, format: "json-truncated" }
+    : { sanitized: out, parsed: null, format: "text" };
+}
+
+/**
+ * Where else a requested attribute may live when Datadog did not lift it to
+ * the top level: Rails Semantic Logger keeps request fields under `payload`,
+ * Datadog trace tags under `named_tags.dd`, and the exception under
+ * `exception`. Each path is also tried under `payload.` and `named_tags.`.
+ */
+const ATTRIBUTE_FALLBACKS: Record<string, string[]> = {
+  "dd.trace_id": ["trace_id", "named_tags.dd.trace_id"],
+  "trace_id": ["dd.trace_id", "named_tags.dd.trace_id"],
+  "dd.span_id": ["span_id", "named_tags.dd.span_id"],
+  "dd.version": ["version", "named_tags.dd.version"],
+  "version": ["dd.version", "named_tags.dd.version"],
+  "error.kind": ["exception.name", "error.class"],
+  "error.message": ["exception.message"],
+  "error.stack": ["exception.stack_trace"],
+  "exception.name": ["error.kind"],
+  "exception.message": ["error.message"],
+  "http.url_details.path": ["payload.path", "path"],
+  "http.method": ["payload.method", "method"],
+  "http.status_code": ["payload.status"],
+  "usr.id": ["named_tags.user_id", "payload.user_id", "user_id"],
+  "user_id": ["named_tags.user_id", "usr.id"],
+  "company_id": ["named_tags.company_id"],
+};
+
+/** The first value found at any of `paths`, trying every source per path. */
+function firstValue(sources: unknown[], paths: string[]): unknown {
+  for (const path of paths) {
+    for (const source of sources) {
+      const v = getAttributePath(source, path);
+      if (v !== undefined && v !== null) return v;
+    }
+  }
+  return null;
+}
+
+/**
+ * Read a requested attribute path from the log's sources in order (custom
+ * attributes, reserved fields, then the parsed nested message), falling back
+ * to the `payload.` / `named_tags.` prefixes and known aliases.
+ */
+export function lookupAttribute(sources: unknown[], path: string): unknown {
+  return firstValue(sources, [
+    path,
+    `payload.${path}`,
+    `named_tags.${path}`,
+    ...(ATTRIBUTE_FALLBACKS[path] ?? []),
+  ]);
+}
+
+/** Structured fields read from a log's attributes and nested message. */
+export type LogFields = {
+  error: { class: string | null; message: string | null; causes: string[] };
+  appFrames: string[];
+  version: string | null;
+  gitSha: string | null;
+  controller: string | null;
+  action: string | null;
+  durationMs: number | null;
+  sql: string[];
+  traceId: string | null;
+};
+
+/** App frames shown per row. */
+const MAX_APP_FRAMES = 5;
+
+/**
+ * Keep stack frames from the app's own `app/` tree (not gems), with the
+ * deploy prefix such as `/srv/my-app/` removed.
+ */
+export function appFrames(stack: unknown): string[] {
+  const frames = Array.isArray(stack)
+    ? stack.filter((f): f is string => typeof f === "string")
+    : typeof stack === "string"
+    ? stack.split(/\n|\\n/)
+    : [];
+  return frames
+    .map((f) => f.trim())
+    .filter((f) => !/\/(gems|bundle|ruby)\//.test(f))
+    .map((f) => /(?:^|\/)(app\/\S.*)$/.exec(f)?.[1])
+    .filter((f): f is string => f !== undefined);
+}
+
+/** SQL statements in free text, such as a PG error or a SQL log line. */
+const SQL_RE =
+  /\b(?:SELECT\s[\s\S]*?\bFROM\b|INSERT INTO\s|UPDATE\s+\S+\s+SET\s|DELETE FROM\s|WITH\s+\S+\s+AS\s*\()[\s\S]*/;
+
+/** Longest SQL statement kept per row. */
+const MAX_SQL_CHARS = 2000;
+
+/** `20.030s` / `12.5ms` / `12.5` (ms) as milliseconds, or null. */
+function toMs(v: unknown): number | null {
+  if (typeof v === "number" && Number.isFinite(v)) return v;
+  if (typeof v !== "string") return null;
+  const m = /^\s*([\d.]+)\s*(ms|s)?\s*$/.exec(v);
+  if (!m) return null;
+  const n = Number(m[1]);
+  if (!Number.isFinite(n)) return null;
+  return m[2] === "s" ? n * 1000 : n;
+}
+
+/** A non-empty string form of a scalar, or null. */
+function str(v: unknown): string | null {
+  if (typeof v === "string") return v.trim() === "" ? null : v.trim();
+  if (typeof v === "number" || typeof v === "bigint") return String(v);
+  return null;
+}
+
+/**
+ * Pull the fields agents need from one log: the exception class and message
+ * (with its cause chain), app stack frames, release version and git SHA,
+ * controller and action, duration, SQL, and trace id. `sources` are checked
+ * in order (custom attributes, reserved fields, parsed nested message, tags);
+ * `text` is the sanitized message, used when it is plain text such as
+ * `PG::QueryCanceled: ERROR: ...`.
+ */
+export function extractLogFields(sources: unknown[], text: string): LogFields {
+  // Semantic Logger writes `exception: {name, message, stack_trace, cause}`;
+  // lograge writes `exception: [class, message]`.
+  const rawException = firstValue(sources, ["exception"]);
+  const exception = Array.isArray(rawException) ? null : rawException;
+  const lograge = Array.isArray(rawException)
+    ? rawException
+    : firstValue(sources, ["payload.exception"]);
+  const pair = Array.isArray(lograge) ? lograge : [];
+  const fromText =
+    /^([A-Z]\w*(?:::[A-Z]\w*)+|[A-Z]\w*(?:Error|Exception)): ([\s\S]*)$/
+      .exec(text);
+  const errorClass =
+    str(firstValue(sources, ["exception.name", "error.kind"])) ??
+      str(pair[0]) ?? (fromText ? fromText[1] : null);
+  const errorMessage =
+    str(firstValue(sources, ["exception.message", "error.message"])) ??
+      str(pair[1]) ??
+      (fromText ? fromText[2].replace(/\\n/g, "\n").trim() : null);
+
+  const causes: string[] = [];
+  const chain: Record<string, unknown>[] = [];
+  let node: unknown = exception;
+  while (node && typeof node === "object" && chain.length < 10) {
+    chain.push(node as Record<string, unknown>);
+    node = (node as Record<string, unknown>).cause;
+  }
+  for (const c of chain.slice(1)) {
+    const name = str(c.name);
+    if (name) causes.push(name);
+  }
+
+  const frames = [
+    ...appFrames(firstValue(sources, ["error.stack", "backtrace"])),
+    ...chain.flatMap((c) => appFrames(c.stack_trace)),
+  ];
+
+  const sqlTexts = [
+    firstValue(sources, ["payload.sql", "sql", "db.statement"]),
+    errorMessage,
+    ...chain.map((c) => c.message),
+    text,
+  ].filter((t): t is string => typeof t === "string");
+  const sql: string[] = [];
+  for (const t of sqlTexts) {
+    const m = SQL_RE.exec(t.replace(/\\n/g, "\n"));
+    if (!m) continue;
+    const stmt = m[0].trim().slice(0, MAX_SQL_CHARS);
+    if (!sql.some((s) => s === stmt)) sql.push(stmt);
+  }
+
+  const sha = str(firstValue(sources, [
+    "git.commit.sha",
+    "git_commit_sha",
+    "git_sha",
+    "revision",
+  ]));
+
+  return {
+    error: {
+      class: errorClass,
+      message: errorMessage === null ? null : errorMessage.slice(0, 1000),
+      causes,
+    },
+    appFrames: [...new Set(frames)].slice(0, MAX_APP_FRAMES),
+    version: str(
+      firstValue(sources, ["named_tags.dd.version", "dd.version", "version"]),
+    ),
+    gitSha: sha && /^[0-9a-f]{7,40}$/i.test(sha) ? sha : null,
+    controller: str(firstValue(sources, ["controller", "payload.controller"])),
+    action: str(firstValue(sources, ["action", "payload.action"])),
+    durationMs: toMs(firstValue(sources, [
+      "duration_ms",
+      "payload.duration_ms",
+      "payload.duration",
+      "duration",
+    ])),
+    sql: sql.slice(0, 3),
+    traceId: str(
+      firstValue(sources, [
+        "trace_id",
+        "dd.trace_id",
+        "named_tags.dd.trace_id",
+      ]),
+    ),
+  };
+}
+
+/** `key:value` Datadog tags as an object, so `git.commit.sha` can be read. */
+function tagsToObject(tags: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!Array.isArray(tags)) return out;
+  for (const t of tags) {
+    if (typeof t !== "string") continue;
+    const i = t.indexOf(":");
+    if (i > 0 && !Object.hasOwn(out, t.slice(0, i))) {
+      out[t.slice(0, i)] = t.slice(i + 1);
+    }
+  }
+  return out;
+}
+
 /** Search response metadata used for pagination and warnings. */
 type DdSearchMeta = {
   meta?: {
@@ -955,8 +1521,10 @@ type DdLog = {
 
 /**
  * Map a v2 logs search response to log rows. Each row keeps the reserved
- * fields and adds the requested attribute paths, read from the custom
- * attributes first and then from the reserved ones (status, host, tags...).
+ * fields, the message with control characters escaped, the structured fields
+ * from {@link extractLogFields}, and the requested attribute paths. A path is
+ * read from the custom attributes, then the reserved ones (status, host,
+ * tags...), then the nested Rails JSON message Datadog could not parse.
  */
 export function parseLogsResponse(
   body: unknown,
@@ -964,19 +1532,29 @@ export function parseLogsResponse(
 ): LogRow[] {
   const data = (body as { data?: DdLog[] })?.data ?? [];
   return data.map((d) => {
-    const custom = d.attributes?.attributes ?? {};
+    const inner = parseInnerMessage(d.attributes?.message ?? "");
+    const sources = [
+      d.attributes?.attributes ?? {},
+      d.attributes ?? {},
+      inner.parsed ?? {},
+      tagsToObject((d.attributes as { tags?: unknown } | undefined)?.tags),
+    ];
     const attributes: Record<string, unknown> = {};
     for (const path of attributePaths) {
-      attributes[path] = getAttributePath(custom, path) ??
-        getAttributePath(d.attributes, path) ?? null;
+      attributes[path] = lookupAttribute(sources, path);
     }
     return {
       id: d.id ?? "",
       timestamp: d.attributes?.timestamp ?? "",
       service: d.attributes?.service ?? "",
       status: d.attributes?.status ?? "",
-      message: d.attributes?.message ?? "",
+      message: inner.sanitized,
+      messageFormat: inner.format,
       host: d.attributes?.host ?? "",
+      ...extractLogFields(
+        sources,
+        inner.format === "text" ? inner.sanitized : "",
+      ),
       attributes,
     };
   });
@@ -1240,8 +1818,15 @@ export async function runSearchLogs(
       (r) => String(r.attributes["http.status_code"] ?? "none"),
     ),
     statusCounts: countBy(rows, (r) => r.status || "none"),
+    serviceCounts: countBy(rows, (r) => r.service || "none"),
+    errorClassCounts: Object.fromEntries(
+      Object.entries(
+        countBy(rows.filter((r) => r.error.class), (r) => r.error.class ?? ""),
+      ).slice(0, 10),
+    ),
     warnings,
     rowsDataName: `logs-${searchId}-rows`,
+    rowsPath: null,
     sample: rows.slice(0, args.sampleSize).map((r) => ({
       ...r,
       message: r.message.length > 300
@@ -1250,6 +1835,80 @@ export async function runSearchLogs(
     })),
   };
   return { record, rows };
+}
+
+/**
+ * The log query for every log of one trace, across services. Datadog keeps
+ * the id as the reserved `trace_id` (128-bit hex for Ruby), as `@dd.trace_id`
+ * (often the low 64 bits in decimal), or only inside a nested message it could
+ * not parse, so the query matches all three for both id forms.
+ */
+export function buildTraceQuery(traceId: string): string {
+  const id = traceId.trim().replace(/^\\?@?(dd\.)?trace_id:/, "").toLowerCase();
+  const isHex = /^[0-9a-f]{32}$/.test(id) ||
+    (/^[0-9a-f]{16}$/.test(id) && /[a-f]/.test(id));
+  if (!isHex && !/^\d{1,39}$/.test(id)) {
+    throw new Error(
+      `@mgreten/datadog-readonly: traceId must be hex (16 or 32 digits) or ` +
+        `decimal, got: ${traceId}`,
+    );
+  }
+  const ids = new Set([id]);
+  if (isHex) {
+    ids.add(BigInt(`0x${id.slice(-16)}`).toString());
+  } else {
+    const n = BigInt(id);
+    ids.add(n.toString(16).padStart(n < (1n << 64n) ? 16 : 32, "0"));
+  }
+  return [...ids]
+    .flatMap((i) => [`trace_id:${i}`, `@dd.trace_id:${i}`, `"${i}"`])
+    .join(" OR ");
+}
+
+/** Find every log of one trace across services in a window. */
+export function runGetTrace(
+  fetchImpl: FetchLike,
+  g: GlobalArgs,
+  args: z.infer<typeof GetTraceArgs>,
+  now: number = Date.now(),
+  rand?: () => string,
+): Promise<{ record: z.infer<typeof SearchLogsResultSchema>; rows: LogRow[] }> {
+  return runSearchLogs(
+    fetchImpl,
+    g,
+    {
+      query: `(${buildTraceQuery(args.traceId)})`,
+      env: args.env,
+      attributes: args.attributes,
+      limit: Math.min(args.maxRows, 1000),
+      maxRows: args.maxRows,
+      sampleSize: args.sampleSize,
+      from: args.from,
+      to: args.to,
+      lookbackMinutes: args.lookbackMinutes,
+    },
+    now,
+    rand,
+  );
+}
+
+/** Oldest-first one-line view of a trace's rows, at most `max` lines. */
+export function formatTraceTimeline(rows: LogRow[], max = 20): string {
+  const ordered = [...rows].sort((a, b) =>
+    a.timestamp < b.timestamp ? -1 : a.timestamp > b.timestamp ? 1 : 0
+  );
+  const lines = ordered.slice(0, max).map((r) => {
+    const where = r.controller
+      ? ` ${r.controller}${r.action ? `#${r.action}` : ""}`
+      : "";
+    const err = r.error.class ? ` ${r.error.class}` : "";
+    const code = r.attributes["http.status_code"];
+    return `  ${r.timestamp} ${r.service} ${r.status}${where}${
+      code == null ? "" : ` ${code}`
+    }${err}`;
+  });
+  if (ordered.length > max) lines.push(`  … ${ordered.length - max} more rows`);
+  return ["timeline (oldest first):", ...lines].join("\n");
 }
 
 /** Short, human-readable lines describing a searchLogs result. */
@@ -1263,6 +1922,12 @@ export function formatSearchSummary(
     `http.status_code: ${formatCounts(record.statusCodeCounts)}`,
     `status: ${formatCounts(record.statusCounts)}`,
   ];
+  if (Object.keys(record.serviceCounts).length > 1) {
+    lines.push(`service: ${formatCounts(record.serviceCounts)}`);
+  }
+  if (Object.keys(record.errorClassCounts).length > 0) {
+    lines.push(`error.class: ${formatCounts(record.errorClassCounts)}`);
+  }
   if (record.truncated) {
     lines.push(
       `more rows match: raise maxRows (max 10000) or resume with --input cursor=${record.nextCursor}`,
@@ -1273,6 +1938,12 @@ export function formatSearchSummary(
     `summary: data.latest("${modelName}", "logs-${record.searchId}")`,
     `all rows (JSON Lines): swamp data query 'modelName == "${modelName}" && name == "${record.rowsDataName}"' --select content`,
   );
+  if (record.rowsPath) {
+    lines.push(
+      `rows file: ${record.rowsPath}`,
+      `rows are JSON Lines, one object per line (not an array): jq -c . ${record.rowsPath}`,
+    );
+  }
   return lines.join("\n");
 }
 
@@ -1316,6 +1987,50 @@ export async function runCountLogs(
     .map((b) => ({ key: b.by ?? {}, count: toCount(b.computes) }))
     .sort((a, b) => b.count - a.count);
   const listed = buckets.reduce((sum, b) => sum + b.count, 0);
+
+  // Datadog answers a groupBy on a path that is not a facet with no buckets,
+  // and one such facet empties a multi-facet groupBy. Find which facet it is,
+  // then try the places Rails keeps that value so the hint names a real facet.
+  const warnings = [...metaWarnings(totalResp), ...metaWarnings(groupedResp)];
+  const missingFacets: string[] = [];
+  if (total > 0 && buckets.length === 0) {
+    const hasBuckets = async (facet: string) => {
+      const resp = await ddRequest(fetchImpl, g, path, {
+        method: "POST",
+        body: buildAggregateBody(effectiveQuery, win, [facet], 1),
+      }) as AggResp;
+      return (resp.data?.buckets ?? []).length > 0;
+    };
+    for (const facet of facets) {
+      if (facets.length === 1 || !(await hasBuckets(facet))) {
+        missingFacets.push(facet);
+      }
+    }
+    for (const facet of missingFacets) {
+      const name = facet.replace(/^@/, "");
+      const candidates = [
+        ...(ATTRIBUTE_FALLBACKS[name] ?? []),
+        `payload.${name}`,
+        `named_tags.${name}`,
+      ].map(toFacet).filter((c) => !facets.includes(c)).slice(0, 4);
+      let alternative: string | null = null;
+      for (const c of candidates) {
+        if (await hasBuckets(c)) {
+          alternative = c.replace(/^@/, "");
+          break;
+        }
+      }
+      const tryInstead = alternative
+        ? `groupBy=${alternative} returns buckets for this query; `
+        : "";
+      warnings.push(
+        `groupBy ${name} returned no buckets although ${total} logs match: ` +
+          `it is not a log facet (or none of these logs has it). ${tryInstead}` +
+          `searchLogs with attributes=${name} reads it per row, including ` +
+          `from the nested Rails message.`,
+      );
+    }
+  }
   return {
     ok: true,
     ts: new Date(now).toISOString(),
@@ -1331,7 +2046,8 @@ export async function runCountLogs(
     total,
     buckets,
     otherCount: Math.max(0, total - listed),
-    warnings: [...metaWarnings(totalResp), ...metaWarnings(groupedResp)],
+    missingFacets,
+    warnings,
   };
 }
 
@@ -1422,14 +2138,24 @@ export async function runCorrelateDeploys(
     );
   }
 
-  const deployRes = await gh([
-    "api",
-    `repos/${githubRepo}/deployments?environment=${deployEnvironment}&per_page=${args.maxDeploys}`,
-  ]);
-  if (!deployRes.ok) {
-    throw new Error(
-      `@mgreten/datadog-readonly: gh deployments fetch failed: ${deployRes.error}`,
-    );
+  // GitHub caps per_page at 100, so larger maxDeploys values need pages.
+  const deploys: DeployRow[] = [];
+  for (let page = 1; deploys.length < args.maxDeploys; page++) {
+    const perPage = Math.min(100, args.maxDeploys);
+    const deployRes = await gh([
+      "api",
+      `repos/${githubRepo}/deployments?environment=${
+        encodeURIComponent(deployEnvironment)
+      }&per_page=${perPage}&page=${page}`,
+    ]);
+    if (!deployRes.ok) {
+      throw new Error(
+        `@mgreten/datadog-readonly: gh deployments fetch failed: ${deployRes.error}`,
+      );
+    }
+    const rows = parseDeployments(deployRes.stdout);
+    deploys.push(...rows.slice(0, args.maxDeploys - deploys.length));
+    if (rows.length < perPage) break;
   }
 
   const prRes = await gh([
@@ -1450,7 +2176,6 @@ export async function runCorrelateDeploys(
     );
   }
 
-  const deploys = parseDeployments(deployRes.stdout);
   const prs = parseMergedPrs(prRes.stdout);
   const suspects = rankSuspects(
     deploys,
@@ -1465,13 +2190,36 @@ export async function runCorrelateDeploys(
   // the in-window count, and an actionable note so an empty result is
   // explainable rather than silently ambiguous.
   const shaMatches = countShaMatches(deploys, prs);
-  const note = buildCorrelationNote({
+  const notes = [buildCorrelationNote({
     deploysScanned: deploys.length,
     prsScanned: prs.length,
     shaMatches,
     maxDeploys: args.maxDeploys,
     maxPrs: args.maxPrs,
-  });
+  })];
+
+  const liveDeploy = await findLiveDeploy(
+    gh,
+    githubRepo,
+    deploys,
+    prs,
+    incidentStartMs,
+  );
+  if (!liveDeploy && deploys.length > 0) {
+    const oldest = deploys.reduce((a, b) =>
+      Date.parse(a.createdAt) <= Date.parse(b.createdAt) ? a : b
+    );
+    notes.push(
+      Date.parse(oldest.createdAt) > incidentStartMs
+        ? `liveDeploy is null: incidentStart is before the oldest of the ` +
+          `${deploys.length} deployments fetched (${oldest.createdAt}); raise ` +
+          `maxDeploys (max 1000)`
+        : `liveDeploy is null: none of the ${MAX_STATUS_CHECKS} newest ` +
+          `deployments created before incidentStart had a success status ` +
+          `covering it`,
+    );
+  }
+  const note = notes.filter((n) => n !== "").join("; ");
 
   return {
     ok: true,
@@ -1487,18 +2235,69 @@ export async function runCorrelateDeploys(
     shaMatches,
     deploysInWindow: suspects.length,
     note,
+    liveDeploy,
     suspects,
   };
 }
 
+/** `path` as an absolute path, resolving a relative one against `baseDir`. */
+export function absolutePath(path: string, baseDir: string): string {
+  if (path.startsWith("/")) return path;
+  const out: string[] = [];
+  for (const seg of `${baseDir}/${path}`.split("/")) {
+    if (seg === "..") out.pop();
+    else if (seg !== "" && seg !== ".") out.push(seg);
+  }
+  return `/${out.join("/")}`;
+}
+
+/**
+ * Write a search's rows file and summary resource, then log the summary with
+ * the rows file's absolute path. Shared by searchLogs and getTrace.
+ */
+async function persistSearch(
+  context: MethodContext,
+  record: z.infer<typeof SearchLogsResultSchema>,
+  rows: LogRow[],
+  extra: { tags?: Record<string, string>; lines?: string } = {},
+): Promise<{ dataHandles: Record<string, unknown>[] }> {
+  const tags = {
+    searchId: record.searchId,
+    resultCount: String(record.resultCount),
+    ...extra.tags,
+  };
+  // Write through the file path so the summary can name it: swamp reports a
+  // path relative to the repo, which breaks for agents in other directories.
+  const writer = context.createFileWriter("log_rows", record.rowsDataName, {
+    tags,
+  });
+  const filePath = await writer.getFilePath();
+  await Deno.writeTextFile(
+    filePath,
+    rows.map((r) => JSON.stringify(r)).join("\n") + "\n",
+  );
+  const rowsHandle = await writer.finalize();
+  const full = { ...record, rowsPath: absolutePath(filePath, context.repoDir) };
+  const handle = await context.writeResource(
+    "log_search",
+    `logs-${record.searchId}`,
+    full,
+    { tags },
+  );
+  const text = formatSearchSummary(full, context.definition.name) +
+    (extra.lines ? `\n${extra.lines}` : "");
+  for (const line of text.split("\n")) context.logger.info(line);
+  return { dataHandles: [handle, rowsHandle] };
+}
+
 /**
  * The swamp model: a read-only Datadog + GitHub incident-context layer with
- * six methods (validateAuth, searchLogs, countLogs, errorEvents, monitorContext,
- * correlateDeploys), each persisting a typed resource.
+ * seven methods (validateAuth, searchLogs, getTrace, countLogs, errorEvents,
+ * monitorContext, correlateDeploys), each persisting a typed resource.
  */
 export const model = {
   type: "@mgreten/datadog-readonly",
-  version: "2026.12.08.1",
+  version: "2026.12.08.2",
   globalArguments: GlobalArgsSchema,
   resources: {
     monitor_context: {
@@ -1602,26 +2401,26 @@ export const model = {
           context.globalArgs,
           args,
         );
-        const tags = {
-          searchId: record.searchId,
-          resultCount: String(record.resultCount),
-        };
-        const rowsHandle = await context
-          .createFileWriter("log_rows", record.rowsDataName, { tags })
-          .writeText(rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
-        const handle = await context.writeResource(
-          "log_search",
-          `logs-${record.searchId}`,
-          record,
-          { tags },
+        return await persistSearch(context, record, rows);
+      },
+    },
+    getTrace: {
+      description:
+        "Find every log of one trace across services in a window (default 24h): matches the trace id as trace_id, @dd.trace_id, or text in a nested message, in hex and decimal forms. Writes the same records as searchLogs (logs-<searchId> and logs-<searchId>-rows) and logs an oldest-first timeline.",
+      arguments: GetTraceArgs,
+      execute: async (
+        args: z.infer<typeof GetTraceArgs>,
+        context: MethodContext,
+      ) => {
+        const { record, rows } = await runGetTrace(
+          realFetch,
+          context.globalArgs,
+          args,
         );
-        for (
-          const line of formatSearchSummary(record, context.definition.name)
-            .split("\n")
-        ) {
-          context.logger.info(line);
-        }
-        return { dataHandles: [handle, rowsHandle] };
+        return await persistSearch(context, record, rows, {
+          tags: { traceId: args.traceId },
+          lines: formatTraceTimeline(rows),
+        });
       },
     },
     countLogs: {
@@ -1681,7 +2480,7 @@ export const model = {
     },
     correlateDeploys: {
       description:
-        "Given an incident window, pull recent GitHub Deployments for the configured environment and recent merged PRs, join them on deploy-SHA == PR-merge-SHA, and rank suspects by how close before the incident each deploy landed. Deterministic; needs the gh CLI but no Datadog auth. Requires githubRepo + deployEnvironment globalArguments.",
+        "Given an incident window, pull recent GitHub Deployments for the configured environment and recent merged PRs, join them on deploy-SHA == PR-merge-SHA, and rank suspects by how close before the incident each deploy landed. Also reports liveDeploy: the commit SHA serving at incidentStart, read from deployment statuses (success until inactive), so it answers which commit was live at time X. Deterministic; needs the gh CLI but no Datadog auth. Requires githubRepo + deployEnvironment globalArguments.",
       arguments: CorrelateDeploysArgs,
       execute: async (
         args: z.infer<typeof CorrelateDeploysArgs>,
@@ -1698,8 +2497,19 @@ export const model = {
           prCount: record.prCount,
           shaMatches: record.shaMatches,
           suspectCount: record.suspects.length,
+          liveSha: record.liveDeploy?.sha ?? null,
+          liveSince: record.liveDeploy?.liveSince ?? null,
           note: record.note,
         });
+        context.logger.info(
+          record.liveDeploy
+            ? `live at ${args.incidentStart}: ${record.liveDeploy.sha} ` +
+              `(deployment ${record.liveDeploy.deploymentId}, live since ` +
+              `${record.liveDeploy.liveSince ?? "unknown"}, replaced ` +
+              `${record.liveDeploy.replacedAt ?? "not yet"}, basis ` +
+              `${record.liveDeploy.basis})`
+            : `live at ${args.incidentStart}: unknown (${record.note})`,
+        );
         const handle = await context.writeResource(
           "deploy_correlation",
           `deploys-${record.ts}`,
